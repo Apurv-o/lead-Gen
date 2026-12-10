@@ -1,0 +1,8 @@
+-- AURVON LEAD ENGINE - Combined Consolidated Schema
+-- Run supabase/migrations/0001_initial_schema.sql followed by
+-- supabase/migrations/0002_rls_and_jobs.sql in the Supabase SQL Editor,
+-- or apply them via Supabase CLI (`supabase db push`).
+--
+-- Note: The legacy MVP schema has been superseded by the normalized 15+ table
+-- architecture in supabase/migrations/. Never expose SUPABASE_SERVICE_ROLE_KEY
+-- in browser code; all server routes use it exclusively on trusted server runtime.

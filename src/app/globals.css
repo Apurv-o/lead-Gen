@@ -1,0 +1,47 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: light;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background-color: #F4F0E5;
+  color: #172424;
+  font-family: var(--font-sans), system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+}
+
+.surface-card {
+  background-color: #FCFBF7;
+  border: 1px solid #DDD7C8;
+  border-radius: 12px;
+}
+
+.surface-charcoal {
+  background-color: #162828;
+  color: #F4F0E5;
+  border: 1px solid #243D3D;
+  border-radius: 12px;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.secret-mask {
+  -webkit-text-security: disc;
+}
