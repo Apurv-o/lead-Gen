@@ -44,6 +44,7 @@ export async function POST(
       lead,
       actorId: auth.user.profileId,
       reextractWebsite,
+      forceRefresh: body?.forceRefresh !== false,
     });
 
     return NextResponse.json(result);

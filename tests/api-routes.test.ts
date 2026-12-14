@@ -73,7 +73,7 @@ describe("Next.js API route integration tests", () => {
     );
     expect(discRes.status).toBe(400);
     const discJson = await discRes.json();
-    expect(discJson.error).toContain("TAVILY_API_KEY");
+    expect(discJson.error).toContain("Search provider");
   });
 
   it("executes full prospect -> score audit -> campaign -> template draft -> compliance gate -> unsubscribe flow", async () => {
@@ -114,17 +114,17 @@ describe("Next.js API route integration tests", () => {
     );
     expect(dupRes.status).toBe(409);
 
-    // 3. Manual score audit
+    // 3. Manual score audit (strict 25/25/20/20/10 criteria)
     const scoreRes = await patchScore(
       new Request(`http://localhost/api/leads/${lead.id}/score`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          industry_relevance_score: 22,
-          technology_opportunity_score: 20,
-          software_requirement_score: 18,
-          growth_signals_score: 11,
-          contact_availability_score: 12,
+          service_fit_score: 22,
+          verified_problems_score: 21,
+          growth_potential_score: 16,
+          service_need_score: 16,
+          info_completeness_score: 8,
           override_reason: "Confirmed portal opportunity during manual review",
         }),
       }),
@@ -133,7 +133,7 @@ describe("Next.js API route integration tests", () => {
     expect(scoreRes.status).toBe(200);
     const scoreJson = await scoreRes.json();
     expect(scoreJson.lead.lead_score).toBe(83);
-    expect(scoreJson.scoreRecord.classification).toBe("High priority");
+    expect(scoreJson.scoreRecord.classification).toBe("High quality");
 
     // 4. Create campaign & enroll lead
     const campRes = await postCampaign(

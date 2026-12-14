@@ -40,7 +40,8 @@ export async function POST(req: Request) {
     return NextResponse.json(result);
   } catch (err) {
     const msg = err instanceof Error ? err.message : "Discovery failed.";
-    const status = msg.includes("TAVILY_API_KEY") ? 400 : 500;
+    const status =
+      msg.includes("No enabled Search provider") || msg.includes("TAVILY_API_KEY") ? 400 : 500;
     return NextResponse.json({ error: msg }, { status });
   }
 }

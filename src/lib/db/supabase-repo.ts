@@ -1,20 +1,35 @@
 import crypto from "node:crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
+  AI_PROVIDER_CATALOG,
   DEFAULT_FOLLOW_UP_INTERVALS,
   normalizeGeminiModel,
+  QUALIFIED_MINIMUM_SCORE,
+  SCORE_BANDS,
+  SEARCH_PROVIDER_CATALOG,
   TARGET_COUNTRIES,
   TARGET_INDUSTRIES,
 } from "../constants";
 import { decryptSecret, maskSecret, normalizeDomain, scoreToTier } from "../crypto";
+import {
+  buildPublicProviderFromRow,
+  INITIAL_DISCOVERY_STAGES,
+  monthStartIso,
+  resolveProviderSecret,
+  sortExecutableProviders,
+} from "../providers/helpers";
 import { getSupabaseAdmin } from "../supabase";
 import type {
   ActivityLog,
+  AiProviderType,
+  ApiUsageLog,
   BackgroundJob,
   Campaign,
   CampaignLead,
   CampaignMetrics,
+  ConfidenceLevel,
   Contact,
+  DiscoveryRun,
   EmailEvent,
   EmailProviderType,
   EmailStyle,
@@ -26,15 +41,24 @@ import type {
   LeadStatus,
   OutreachMessage,
   OverviewStats,
+  ProviderCategory,
+  ProviderConfigPublic,
+  ProviderUsageSummary,
+  ScoreBreakdown,
+  SearchProviderType,
   SuppressionEntry,
   UserSettingsPublic,
+  VerificationStatus,
   WebsiteSignals,
 } from "../types";
 import type {
   AnalyticsSummary,
+  CreateProviderInput,
   DatabaseRepository,
+  ExecutableProviderConfig,
   LeadFilters,
   ResolvedSecrets,
+  UpdateProviderPatch,
   UpsertLeadInput,
   WorkspaceContext,
 } from "./repository";
@@ -124,8 +148,19 @@ export class SupabaseRepository implements DatabaseRepository {
       discovery_date: String(row.discovery_date),
       opportunity_summary: String(row.opportunity_summary || ""),
       lead_score: Number(row.lead_score || 0),
-      score_tier: (row.score_tier as Lead["score_tier"]) || "low_priority",
+      score_tier: (row.score_tier as Lead["score_tier"]) || "unqualified",
       status: (row.status as LeadStatus) || "new",
+      verification_status: (row.verification_status as VerificationStatus) || "unverified",
+      confidence_level: (row.confidence_level as ConfidenceLevel) || "low",
+      evidence_summary: String(row.evidence_summary || ""),
+      specific_problem: String(row.specific_problem || ""),
+      recommended_service: String(row.recommended_service || ""),
+      score_breakdown_json: (row.score_breakdown_json as Partial<ScoreBreakdown>) || {},
+      discovery_provider: String(row.discovery_provider || "manual"),
+      ai_provider_used: String(row.ai_provider_used || ""),
+      ai_model_used: String(row.ai_model_used || ""),
+      last_researched_at: row.last_researched_at ? String(row.last_researched_at) : null,
+      rejection_reason: String(row.rejection_reason || ""),
       assigned_campaign_id: row.assigned_campaign_id ? String(row.assigned_campaign_id) : null,
       assigned_campaign_name: campObj?.name ? String(campObj.name) : null,
       last_contact_date: row.last_contact_date ? String(row.last_contact_date) : null,
@@ -250,6 +285,8 @@ export class SupabaseRepository implements DatabaseRepository {
       );
     }
 
+    await this.ensureSeededProviders(org.id);
+
     return {
       organizationId: org.id,
       organizationName: org.name,
@@ -258,6 +295,65 @@ export class SupabaseRepository implements DatabaseRepository {
       profileName: profile.full_name,
       role: profile.role,
     };
+  }
+
+  private async ensureSeededProviders(organizationId: string): Promise<void> {
+    const client = sb();
+    const { count } = await client
+      .from("provider_configs")
+      .select("id", { count: "exact", head: true })
+      .eq("organization_id", organizationId);
+    if (count && count > 0) return;
+
+    const settingsRow = (
+      await client
+        .from("user_settings")
+        .select("gemini_model, gemini_api_key_encrypted, tavily_api_key_encrypted, monthly_ai_budget_usd")
+        .eq("organization_id", organizationId)
+        .maybeSingle()
+    ).data as
+      | {
+          gemini_model?: string;
+          gemini_api_key_encrypted?: string | null;
+          tavily_api_key_encrypted?: string | null;
+          monthly_ai_budget_usd?: number;
+        }
+      | null;
+
+    const geminiCat = AI_PROVIDER_CATALOG.find((p) => p.id === "gemini")!;
+    const tavilyCat = SEARCH_PROVIDER_CATALOG.find((p) => p.id === "tavily")!;
+    await client.from("provider_configs").insert([
+      {
+        organization_id: organizationId,
+        category: "ai",
+        provider_type: "gemini",
+        label: "Google Gemini (Primary)",
+        is_enabled: true,
+        priority_role: "primary",
+        priority_order: 1,
+        model: normalizeGeminiModel(settingsRow?.gemini_model),
+        screening_model: geminiCat.defaultScreeningModel,
+        base_url: geminiCat.defaultBaseUrl,
+        api_key_encrypted: settingsRow?.gemini_api_key_encrypted ?? null,
+        monthly_request_limit: 2000,
+        monthly_budget_usd: Number(settingsRow?.monthly_ai_budget_usd ?? 20),
+      },
+      {
+        organization_id: organizationId,
+        category: "search",
+        provider_type: "tavily",
+        label: "Tavily Search (Primary)",
+        is_enabled: true,
+        priority_role: "primary",
+        priority_order: 1,
+        model: "advanced",
+        screening_model: "basic",
+        base_url: tavilyCat.defaultBaseUrl,
+        api_key_encrypted: settingsRow?.tavily_api_key_encrypted ?? null,
+        monthly_request_limit: 1000,
+        monthly_budget_usd: 20,
+      },
+    ]);
   }
 
   async getProfileByEmail(email: string) {
@@ -305,8 +401,34 @@ export class SupabaseRepository implements DatabaseRepository {
 
     const mappedLeads = leads.map((r) => this.mapLead(r));
     const totalLeads = mappedLeads.length;
-    const qualifiedLeads = mappedLeads.filter((l) => l.lead_score >= 65).length;
-    const highQualityLeads = mappedLeads.filter((l) => l.lead_score >= 80).length;
+    const isQual80 = (l: Lead) =>
+      l.lead_score >= QUALIFIED_MINIMUM_SCORE &&
+      l.verification_status === "verified" &&
+      l.status !== "disqualified" &&
+      l.status !== "do_not_contact";
+
+    const qualifiedLeads = mappedLeads.filter(isQual80).length;
+    const excellentLeads = mappedLeads.filter((l) => isQual80(l) && l.lead_score >= SCORE_BANDS.EXCELLENT_MIN).length;
+    const highQualityLeads = mappedLeads.filter(
+      (l) => isQual80(l) && l.lead_score < SCORE_BANDS.EXCELLENT_MIN
+    ).length;
+    const potentialLeads = mappedLeads.filter(
+      (l) =>
+        l.lead_score >= SCORE_BANDS.POTENTIAL_MIN &&
+        !isQual80(l) &&
+        l.verification_status !== "rejected" &&
+        l.status !== "disqualified" &&
+        l.status !== "do_not_contact"
+    ).length;
+    const unqualifiedLeads = mappedLeads.filter(
+      (l) =>
+        l.lead_score < SCORE_BANDS.POTENTIAL_MIN ||
+        l.verification_status === "rejected" ||
+        l.status === "disqualified" ||
+        l.status === "do_not_contact"
+    ).length;
+    const verifiedWebsites = mappedLeads.filter((l) => l.verification_status === "verified").length;
+    const unverifiedProspects = mappedLeads.filter((l) => l.verification_status === "unverified").length;
     const contactableLeads = mappedLeads.filter(
       (l) => Boolean(l.public_email || l.public_phone || l.contact_page)
     ).length;
@@ -327,24 +449,50 @@ export class SupabaseRepository implements DatabaseRepository {
           : 0;
 
     const acqMap = new Map<string, number>();
-    const countryMap = new Map<string, number>();
-    const industryMap = new Map<string, number>();
-    const tierMap = new Map<string, number>();
+    const countryMap = new Map<string, { count: number; qualified: number; scoreSum: number }>();
+    const industryMap = new Map<string, { count: number; qualified: number; scoreSum: number }>();
 
     for (const l of mappedLeads) {
       const day = l.discovery_date.slice(0, 10);
       acqMap.set(day, (acqMap.get(day) || 0) + 1);
-      countryMap.set(l.country, (countryMap.get(l.country) || 0) + 1);
-      industryMap.set(l.industry, (industryMap.get(l.industry) || 0) + 1);
-      tierMap.set(l.score_tier, (tierMap.get(l.score_tier) || 0) + 1);
+      const cEntry = countryMap.get(l.country) || { count: 0, qualified: 0, scoreSum: 0 };
+      cEntry.count += 1;
+      if (isQual80(l)) cEntry.qualified += 1;
+      cEntry.scoreSum += l.lead_score;
+      countryMap.set(l.country, cEntry);
+
+      const iEntry = industryMap.get(l.industry) || { count: 0, qualified: 0, scoreSum: 0 };
+      iEntry.count += 1;
+      if (isQual80(l)) iEntry.qualified += 1;
+      iEntry.scoreSum += l.lead_score;
+      industryMap.set(l.industry, iEntry);
     }
 
+    const runs = await this.listDiscoveryRuns(organizationId, 50);
+    const rawSum = runs.reduce((acc, r) => acc + r.discovered_raw_count, 0);
+    const qualSum = runs.reduce((acc, r) => acc + r.qualified_count, 0);
+    const completedRuns = runs.filter((r) => r.status === "completed").length;
+    const discoverySuccessRate =
+      rawSum > 0
+        ? Number(((qualSum / rawSum) * 100).toFixed(1))
+        : runs.length > 0
+          ? Number(((completedRuns / runs.length) * 100).toFixed(1))
+          : 0;
+
+    const usageSummary = await this.getMonthlyUsageSummary(organizationId);
+    const providers = await this.listProviderConfigs(organizationId);
     const recentActivity = await this.listActivityLogs(organizationId, undefined, 10);
+    const topProspects = mappedLeads.filter(isQual80).slice(0, 6);
 
     return {
       total_discovered_leads: totalLeads,
       qualified_leads: qualifiedLeads,
+      excellent_leads: excellentLeads,
       high_quality_leads: highQualityLeads,
+      potential_leads: potentialLeads,
+      unqualified_leads: unqualifiedLeads,
+      verified_websites: verifiedWebsites,
+      unverified_prospects: unverifiedProspects,
       contactable_leads: contactableLeads,
       campaigns_count: campaigns.length,
       active_campaigns_count: campaigns.filter((c) => c.status === "active").length,
@@ -354,26 +502,50 @@ export class SupabaseRepository implements DatabaseRepository {
       meetings_booked: meetingsBooked,
       conversion_rate: conversionRate,
       average_lead_score: avgScore,
+      discovery_runs_count: runs.length,
+      discovery_success_rate: discoverySuccessRate,
+      monthly_api_requests: usageSummary.totalRequests,
+      monthly_estimated_cost_usd: usageSummary.totalCostUsd,
+      provider_health: providers.map((p) => ({
+        id: p.id,
+        label: p.label,
+        category: p.category,
+        provider_type: p.provider_type,
+        priority_role: p.priority_role,
+        is_enabled: p.is_enabled,
+        last_test_ok: p.last_test_ok,
+        last_tested_at: p.last_tested_at,
+      })),
       acquisition_series: [...acqMap.entries()]
         .sort(([a], [b]) => a.localeCompare(b))
         .slice(-30)
         .map(([date, count]) => ({ date, count })),
       country_distribution: [...countryMap.entries()]
-        .sort((a, b) => b[1] - a[1])
+        .sort((a, b) => b[1].count - a[1].count)
         .slice(0, 10)
-        .map(([name, count]) => ({ name, count })),
+        .map(([name, v]) => ({
+          name,
+          count: v.count,
+          qualified_count: v.qualified,
+          avg_score: v.count ? Number((v.scoreSum / v.count).toFixed(1)) : 0,
+        })),
       industry_distribution: [...industryMap.entries()]
-        .sort((a, b) => b[1] - a[1])
+        .sort((a, b) => b[1].count - a[1].count)
         .slice(0, 10)
-        .map(([name, count]) => ({ name, count })),
+        .map(([name, v]) => ({
+          name,
+          count: v.count,
+          qualified_count: v.qualified,
+          avg_score: v.count ? Number((v.scoreSum / v.count).toFixed(1)) : 0,
+        })),
       quality_distribution: [
-        { tier: "High priority", count: tierMap.get("high_priority") || 0 },
-        { tier: "Qualified", count: tierMap.get("qualified") || 0 },
-        { tier: "Potential", count: tierMap.get("potential") || 0 },
-        { tier: "Low priority", count: tierMap.get("low_priority") || 0 },
+        { tier: "Excellent", count: excellentLeads },
+        { tier: "High quality", count: highQualityLeads },
+        { tier: "Potential", count: potentialLeads },
+        { tier: "Unqualified", count: unqualifiedLeads },
       ],
       recent_activity: recentActivity,
-      top_prospects: mappedLeads.slice(0, 6),
+      top_prospects: topProspects,
     };
   }
 
@@ -394,7 +566,7 @@ export class SupabaseRepository implements DatabaseRepository {
     for (const l of leads) {
       const c = countryMap.get(l.country) || { leads: 0, qualified: 0, contacted: 0 };
       c.leads += 1;
-      if (l.lead_score >= 65) c.qualified += 1;
+      if (l.lead_score >= QUALIFIED_MINIMUM_SCORE && l.verification_status === "verified") c.qualified += 1;
       if (["contacted", "replied", "interested", "converted"].includes(l.status)) c.contacted += 1;
       countryMap.set(l.country, c);
 
@@ -409,7 +581,7 @@ export class SupabaseRepository implements DatabaseRepository {
     return {
       funnel: [
         { stage: "Discovered", count: overview.total_discovered_leads },
-        { stage: "Qualified (65+)", count: overview.qualified_leads },
+        { stage: "Qualified (80+ Verified)", count: overview.qualified_leads },
         { stage: "Approved Outreach", count: Number(approvedCountRes.count || 0) },
         { stage: "Emails Sent", count: overview.emails_sent },
         { stage: "Replies", count: overview.replies_received },
@@ -458,6 +630,30 @@ export class SupabaseRepository implements DatabaseRepository {
     if (filters.country && filters.country !== "all") q = q.eq("country", filters.country);
     if (filters.industry && filters.industry !== "all") q = q.eq("industry", filters.industry);
     if (filters.status && filters.status !== "all") q = q.eq("status", filters.status);
+    if (filters.verificationStatus && filters.verificationStatus !== "all") {
+      q = q.eq("verification_status", filters.verificationStatus);
+    }
+    if (filters.provider && filters.provider !== "all") {
+      q = q.or(`discovery_provider.ilike.${filters.provider},ai_provider_used.ilike.${filters.provider}`);
+    }
+    if (filters.qualityView === "qualified_80") {
+      q = q
+        .gte("lead_score", QUALIFIED_MINIMUM_SCORE)
+        .eq("verification_status", "verified")
+        .neq("status", "disqualified")
+        .neq("status", "do_not_contact");
+    } else if (filters.qualityView === "potential") {
+      q = q
+        .gte("lead_score", SCORE_BANDS.POTENTIAL_MIN)
+        .neq("verification_status", "rejected")
+        .neq("status", "disqualified")
+        .neq("status", "do_not_contact")
+        .or(`lead_score.lt.${QUALIFIED_MINIMUM_SCORE},verification_status.neq.verified`);
+    } else if (filters.qualityView === "unqualified") {
+      q = q.or(
+        `lead_score.lt.${SCORE_BANDS.POTENTIAL_MIN},verification_status.eq.rejected,status.eq.disqualified,status.eq.do_not_contact`
+      );
+    }
     if (typeof filters.minScore === "number") q = q.gte("lead_score", filters.minScore);
     if (typeof filters.maxScore === "number") q = q.lte("lead_score", filters.maxScore);
     if (filters.hasEmail) q = q.not("public_email", "is", null).neq("public_email", "");
@@ -528,6 +724,17 @@ export class SupabaseRepository implements DatabaseRepository {
           lead_score: score,
           score_tier: scoreToTier(score),
           status: input.status || "new",
+          verification_status: input.verification_status || "unverified",
+          confidence_level: input.confidence_level || "low",
+          evidence_summary: input.evidence_summary || "",
+          specific_problem: input.specific_problem || "",
+          recommended_service: input.recommended_service || "",
+          score_breakdown_json: input.score_breakdown_json || {},
+          discovery_provider: input.discovery_provider || "manual",
+          ai_provider_used: input.ai_provider_used || "",
+          ai_model_used: input.ai_model_used || "",
+          last_researched_at: input.last_researched_at ?? null,
+          rejection_reason: input.rejection_reason || "",
           notes: input.notes || "",
           website_signals_json: input.website_signals_json || { fetched: false, fetch_status: "not_checked" },
         })
@@ -554,6 +761,17 @@ export class SupabaseRepository implements DatabaseRepository {
       opportunity_summary: input.opportunity_summary || existing.opportunity_summary,
       lead_score: typeof input.lead_score === "number" ? input.lead_score : existing.lead_score,
       score_tier: typeof input.lead_score === "number" ? scoreToTier(input.lead_score) : existing.score_tier,
+      verification_status: input.verification_status ?? existing.verification_status,
+      confidence_level: input.confidence_level ?? existing.confidence_level,
+      evidence_summary: input.evidence_summary || existing.evidence_summary,
+      specific_problem: input.specific_problem || existing.specific_problem,
+      recommended_service: input.recommended_service || existing.recommended_service,
+      score_breakdown_json: input.score_breakdown_json ?? existing.score_breakdown_json,
+      discovery_provider: input.discovery_provider || existing.discovery_provider,
+      ai_provider_used: input.ai_provider_used || existing.ai_provider_used,
+      ai_model_used: input.ai_model_used || existing.ai_model_used,
+      last_researched_at: input.last_researched_at ?? existing.last_researched_at,
+      rejection_reason: input.rejection_reason ?? existing.rejection_reason,
       website_signals_json: input.website_signals_json ?? existing.website_signals_json,
     });
     return { lead: updated || existing, created: false };
@@ -579,6 +797,17 @@ export class SupabaseRepository implements DatabaseRepository {
         | "lead_score"
         | "score_tier"
         | "status"
+        | "verification_status"
+        | "confidence_level"
+        | "evidence_summary"
+        | "specific_problem"
+        | "recommended_service"
+        | "score_breakdown_json"
+        | "discovery_provider"
+        | "ai_provider_used"
+        | "ai_model_used"
+        | "last_researched_at"
+        | "rejection_reason"
         | "assigned_campaign_id"
         | "last_contact_date"
         | "next_follow_up_date"
@@ -1527,6 +1756,9 @@ export class SupabaseRepository implements DatabaseRepository {
       require_human_approval: row.require_human_approval === undefined ? true : Boolean(row.require_human_approval),
       compliance_lawful_basis: String(row.compliance_lawful_basis || ""),
       physical_address: String(row.physical_address || ""),
+      research_cache_days: Number(row.research_cache_days ?? 7),
+      enable_cheap_screening: row.enable_cheap_screening === undefined ? true : Boolean(row.enable_cheap_screening),
+      monthly_ai_budget_usd: Number(row.monthly_ai_budget_usd ?? 20),
       updated_at: String(row.updated_at || new Date().toISOString()),
       secrets: {
         gemini: {
@@ -1564,6 +1796,340 @@ export class SupabaseRepository implements DatabaseRepository {
       "updateSettings"
     );
     return this.getSettings(organizationId);
+  }
+
+  async listProviderConfigs(organizationId: string, category?: ProviderCategory): Promise<ProviderConfigPublic[]> {
+    const client = sb();
+    await this.ensureSeededProviders(organizationId);
+    let q = client.from("provider_configs").select("*").eq("organization_id", organizationId);
+    if (category) q = q.eq("category", category);
+    const rows = assertOk(
+      await q.order("priority_order", { ascending: true }).order("created_at", { ascending: true }),
+      "listProviderConfigs"
+    ) as Array<Record<string, unknown>>;
+    return rows.map((r) => buildPublicProviderFromRow(r, (r.extra_config_json as Record<string, unknown>) || {}));
+  }
+
+  async listExecutableProviders(
+    organizationId: string,
+    category: ProviderCategory,
+    preferredProvider?: string
+  ): Promise<ExecutableProviderConfig[]> {
+    const client = sb();
+    await this.ensureSeededProviders(organizationId);
+    const rows = assertOk(
+      await client
+        .from("provider_configs")
+        .select("*")
+        .eq("organization_id", organizationId)
+        .eq("category", category)
+        .eq("is_enabled", true)
+        .neq("priority_role", "disabled"),
+      "listExecutableProviders"
+    ) as Array<Record<string, unknown>>;
+
+    const mapped: ExecutableProviderConfig[] = rows
+      .map((r) => {
+        const pub = buildPublicProviderFromRow(r, (r.extra_config_json as Record<string, unknown>) || {});
+        const { apiKey } = resolveProviderSecret(pub.provider_type, r.api_key_encrypted ? String(r.api_key_encrypted) : null);
+        return { ...pub, apiKey };
+      })
+      .filter((p) => Boolean(p.apiKey) || (p.provider_type.startsWith("custom_") && Boolean(p.base_url)));
+
+    return sortExecutableProviders(mapped, preferredProvider);
+  }
+
+  async getExecutableProviderById(organizationId: string, id: string): Promise<ExecutableProviderConfig | null> {
+    const client = sb();
+    await this.ensureSeededProviders(organizationId);
+    const row = assertOk(
+      await client
+        .from("provider_configs")
+        .select("*")
+        .eq("organization_id", organizationId)
+        .eq("id", id)
+        .maybeSingle(),
+      "getExecutableProviderById"
+    ) as Record<string, unknown> | null;
+    if (!row) return null;
+    const pub = buildPublicProviderFromRow(row, (row.extra_config_json as Record<string, unknown>) || {});
+    const { apiKey } = resolveProviderSecret(pub.provider_type, row.api_key_encrypted ? String(row.api_key_encrypted) : null);
+    return { ...pub, apiKey };
+  }
+
+  async createProviderConfig(input: CreateProviderInput): Promise<ProviderConfigPublic> {
+    const client = sb();
+    const role = input.priority_role || "secondary";
+    if (role === "primary") {
+      await client
+        .from("provider_configs")
+        .update({ priority_role: "fallback" })
+        .eq("organization_id", input.organization_id)
+        .eq("category", input.category)
+        .eq("priority_role", "primary");
+    }
+    const row = assertOk(
+      await client
+        .from("provider_configs")
+        .insert({
+          organization_id: input.organization_id,
+          category: input.category,
+          provider_type: input.provider_type,
+          label: input.label.trim(),
+          is_enabled: input.is_enabled ?? true,
+          priority_role: role,
+          priority_order: input.priority_order ?? (role === "primary" ? 1 : role === "fallback" ? 2 : 10),
+          model: input.provider_type === "gemini" ? normalizeGeminiModel(input.model) : input.model || "",
+          screening_model: input.screening_model || "",
+          base_url: input.base_url || "",
+          extra_config_json: input.extra_config_json || {},
+          api_key_encrypted: input.api_key_encrypted ?? null,
+          monthly_request_limit: input.monthly_request_limit ?? 1000,
+          monthly_budget_usd: input.monthly_budget_usd ?? 25,
+        })
+        .select("*")
+        .single(),
+      "createProviderConfig"
+    ) as Record<string, unknown>;
+    return buildPublicProviderFromRow(row, (row.extra_config_json as Record<string, unknown>) || {});
+  }
+
+  async updateProviderConfig(
+    organizationId: string,
+    id: string,
+    patch: UpdateProviderPatch
+  ): Promise<ProviderConfigPublic | null> {
+    const client = sb();
+    const existing = assertOk(
+      await client
+        .from("provider_configs")
+        .select("*")
+        .eq("organization_id", organizationId)
+        .eq("id", id)
+        .maybeSingle(),
+      "readProviderForUpdate"
+    ) as Record<string, unknown> | null;
+    if (!existing) return null;
+
+    if (patch.priority_role === "primary") {
+      await client
+        .from("provider_configs")
+        .update({ priority_role: "fallback" })
+        .eq("organization_id", organizationId)
+        .eq("category", String(existing.category))
+        .neq("id", id)
+        .eq("priority_role", "primary");
+    }
+
+    const updateObj: Record<string, unknown> = { ...patch };
+    if (patch.model !== undefined && String(existing.provider_type) === "gemini") {
+      updateObj.model = normalizeGeminiModel(patch.model);
+    }
+    const row = assertOk(
+      await client
+        .from("provider_configs")
+        .update(updateObj)
+        .eq("organization_id", organizationId)
+        .eq("id", id)
+        .select("*")
+        .maybeSingle(),
+      "updateProviderConfig"
+    ) as Record<string, unknown> | null;
+    return row ? buildPublicProviderFromRow(row, (row.extra_config_json as Record<string, unknown>) || {}) : null;
+  }
+
+  async deleteProviderConfig(organizationId: string, id: string): Promise<boolean> {
+    const client = sb();
+    assertOk(
+      await client.from("provider_configs").delete().eq("organization_id", organizationId).eq("id", id),
+      "deleteProviderConfig"
+    );
+    return true;
+  }
+
+  async logApiUsage(input: {
+    organization_id: string;
+    category: ProviderCategory;
+    provider_id?: string | null;
+    provider_type: string;
+    model?: string;
+    operation: ApiUsageLog["operation"];
+    status: ApiUsageLog["status"];
+    prompt_tokens?: number;
+    completion_tokens?: number;
+    requests_count?: number;
+    estimated_cost_usd?: number;
+    latency_ms?: number;
+    error_message?: string | null;
+  }): Promise<void> {
+    const client = sb();
+    assertOk(
+      await client.from("api_usage_logs").insert({
+        organization_id: input.organization_id,
+        category: input.category,
+        provider_id: input.provider_id ?? null,
+        provider_type: input.provider_type,
+        model: input.model || "",
+        operation: input.operation,
+        status: input.status,
+        prompt_tokens: input.prompt_tokens ?? 0,
+        completion_tokens: input.completion_tokens ?? 0,
+        requests_count: input.requests_count ?? 1,
+        estimated_cost_usd: input.estimated_cost_usd ?? 0,
+        latency_ms: input.latency_ms ?? 0,
+        error_message: input.error_message ?? null,
+      }),
+      "logApiUsage"
+    );
+  }
+
+  async getMonthlyUsageSummary(organizationId: string): Promise<{
+    totalRequests: number;
+    totalCostUsd: number;
+    byProvider: ProviderUsageSummary[];
+    recentLogs: ApiUsageLog[];
+  }> {
+    const client = sb();
+    const since = monthStartIso();
+    const rows = assertOk(
+      await client
+        .from("api_usage_logs")
+        .select("*")
+        .eq("organization_id", organizationId)
+        .gte("created_at", since)
+        .order("created_at", { ascending: false })
+        .limit(500),
+      "getMonthlyUsageSummary"
+    ) as ApiUsageLog[];
+
+    const map = new Map<string, ProviderUsageSummary>();
+    for (const r of rows) {
+      const key = `${r.provider_id || "none"}:${r.provider_type}:${r.category}`;
+      const existing = map.get(key) || {
+        provider_id: r.provider_id,
+        provider_type: r.provider_type,
+        category: r.category,
+        requests_this_month: 0,
+        successful_requests: 0,
+        failed_requests: 0,
+        cached_hits: 0,
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        estimated_cost_usd: 0,
+      };
+      existing.requests_this_month += Number(r.requests_count || 1);
+      if (r.status === "success") existing.successful_requests += Number(r.requests_count || 1);
+      if (r.status === "failed" || r.status === "rate_limited") {
+        existing.failed_requests += Number(r.requests_count || 1);
+      }
+      if (r.status === "cached_hit") existing.cached_hits += Number(r.requests_count || 1);
+      existing.prompt_tokens += Number(r.prompt_tokens || 0);
+      existing.completion_tokens += Number(r.completion_tokens || 0);
+      existing.estimated_cost_usd += Number(r.estimated_cost_usd || 0);
+      map.set(key, existing);
+    }
+
+    const byProvider = [...map.values()].map((p) => ({
+      ...p,
+      estimated_cost_usd: Number(p.estimated_cost_usd.toFixed(4)),
+    }));
+    const totalRequests = byProvider.reduce((acc, p) => acc + p.requests_this_month, 0);
+    const totalCostUsd = Number(byProvider.reduce((acc, p) => acc + p.estimated_cost_usd, 0).toFixed(4));
+    return { totalRequests, totalCostUsd, byProvider, recentLogs: rows.slice(0, 25) };
+  }
+
+  async getProviderMonthlyUsage(
+    organizationId: string,
+    providerId: string
+  ): Promise<{ requests: number; costUsd: number }> {
+    const client = sb();
+    const since = monthStartIso();
+    const rows = assertOk(
+      await client
+        .from("api_usage_logs")
+        .select("requests_count, estimated_cost_usd")
+        .eq("organization_id", organizationId)
+        .eq("provider_id", providerId)
+        .gte("created_at", since)
+        .neq("status", "cached_hit"),
+      "getProviderMonthlyUsage"
+    ) as Array<{ requests_count: number; estimated_cost_usd: number }>;
+    return {
+      requests: rows.reduce((acc, r) => acc + Number(r.requests_count || 1), 0),
+      costUsd: rows.reduce((acc, r) => acc + Number(r.estimated_cost_usd || 0), 0),
+    };
+  }
+
+  async createDiscoveryRun(input: {
+    organization_id: string;
+    country: string;
+    industry: string;
+    keywords: string;
+    target_count: number;
+  }): Promise<DiscoveryRun> {
+    const client = sb();
+    return assertOk(
+      await client
+        .from("discovery_runs")
+        .insert({
+          organization_id: input.organization_id,
+          country: input.country,
+          industry: input.industry,
+          keywords: input.keywords,
+          target_count: input.target_count,
+          stage: "search",
+          stages_json: INITIAL_DISCOVERY_STAGES,
+          status: "running",
+        })
+        .select("*")
+        .single(),
+      "createDiscoveryRun"
+    ) as DiscoveryRun;
+  }
+
+  async updateDiscoveryRun(
+    organizationId: string,
+    id: string,
+    patch: Partial<
+      Pick<
+        DiscoveryRun,
+        | "stage"
+        | "stages_json"
+        | "discovered_raw_count"
+        | "verified_websites_count"
+        | "qualified_count"
+        | "unqualified_count"
+        | "duplicates_skipped"
+        | "providers_used_json"
+        | "status"
+        | "error_message"
+      >
+    >
+  ): Promise<DiscoveryRun | null> {
+    const client = sb();
+    return assertOk(
+      await client
+        .from("discovery_runs")
+        .update(patch)
+        .eq("organization_id", organizationId)
+        .eq("id", id)
+        .select("*")
+        .maybeSingle(),
+      "updateDiscoveryRun"
+    ) as DiscoveryRun | null;
+  }
+
+  async listDiscoveryRuns(organizationId: string, limit = 15): Promise<DiscoveryRun[]> {
+    const client = sb();
+    return assertOk(
+      await client
+        .from("discovery_runs")
+        .select("*")
+        .eq("organization_id", organizationId)
+        .order("created_at", { ascending: false })
+        .limit(limit),
+      "listDiscoveryRuns"
+    ) as DiscoveryRun[];
   }
 
   async listJobs(organizationId: string, limit = 30): Promise<BackgroundJob[]> {

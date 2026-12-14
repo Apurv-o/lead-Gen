@@ -1,9 +1,13 @@
 import type {
   ActivityLog,
+  AiProviderType,
+  ApiUsageLog,
   BackgroundJob,
   Campaign,
   CampaignLead,
+  ConfidenceLevel,
   Contact,
+  DiscoveryRun,
   EmailEvent,
   EmailProviderType,
   EmailStyle,
@@ -15,8 +19,15 @@ import type {
   LeadStatus,
   OutreachMessage,
   OverviewStats,
+  ProviderCategory,
+  ProviderConfigPublic,
+  ProviderPriorityRole,
+  ProviderUsageSummary,
+  ScoreBreakdown,
+  SearchProviderType,
   SuppressionEntry,
   UserSettingsPublic,
+  VerificationStatus,
   WebsiteSignals,
 } from "../types";
 
@@ -34,6 +45,9 @@ export interface LeadFilters {
   country?: string;
   industry?: string;
   status?: LeadStatus | "all";
+  verificationStatus?: VerificationStatus | "all";
+  provider?: string;
+  qualityView?: "qualified_80" | "potential" | "unqualified" | "all";
   minScore?: number;
   maxScore?: number;
   hasEmail?: boolean;
@@ -62,8 +76,57 @@ export interface UpsertLeadInput {
   opportunity_summary?: string;
   lead_score?: number;
   status?: LeadStatus;
+  verification_status?: VerificationStatus;
+  confidence_level?: ConfidenceLevel;
+  evidence_summary?: string;
+  specific_problem?: string;
+  recommended_service?: string;
+  score_breakdown_json?: Partial<ScoreBreakdown>;
+  discovery_provider?: string;
+  ai_provider_used?: string;
+  ai_model_used?: string;
+  last_researched_at?: string | null;
+  rejection_reason?: string;
   notes?: string;
   website_signals_json?: WebsiteSignals;
+}
+
+export interface ExecutableProviderConfig extends ProviderConfigPublic {
+  apiKey: string | null;
+}
+
+export interface CreateProviderInput {
+  organization_id: string;
+  category: ProviderCategory;
+  provider_type: AiProviderType | SearchProviderType;
+  label: string;
+  is_enabled?: boolean;
+  priority_role?: ProviderPriorityRole;
+  priority_order?: number;
+  model?: string;
+  screening_model?: string;
+  base_url?: string;
+  extra_config_json?: Record<string, unknown>;
+  api_key_encrypted?: string | null;
+  monthly_request_limit?: number;
+  monthly_budget_usd?: number;
+}
+
+export interface UpdateProviderPatch {
+  label?: string;
+  is_enabled?: boolean;
+  priority_role?: ProviderPriorityRole;
+  priority_order?: number;
+  model?: string;
+  screening_model?: string;
+  base_url?: string;
+  extra_config_json?: Record<string, unknown>;
+  api_key_encrypted?: string | null;
+  monthly_request_limit?: number;
+  monthly_budget_usd?: number;
+  last_tested_at?: string | null;
+  last_test_ok?: boolean | null;
+  last_test_detail?: string;
 }
 
 export interface ResolvedSecrets {
@@ -143,6 +206,17 @@ export interface DatabaseRepository {
         | "lead_score"
         | "score_tier"
         | "status"
+        | "verification_status"
+        | "confidence_level"
+        | "evidence_summary"
+        | "specific_problem"
+        | "recommended_service"
+        | "score_breakdown_json"
+        | "discovery_provider"
+        | "ai_provider_used"
+        | "ai_model_used"
+        | "last_researched_at"
+        | "rejection_reason"
         | "assigned_campaign_id"
         | "last_contact_date"
         | "next_follow_up_date"
@@ -388,11 +462,84 @@ export interface DatabaseRepository {
       require_human_approval?: boolean;
       compliance_lawful_basis?: string;
       physical_address?: string;
+      research_cache_days?: number;
+      enable_cheap_screening?: boolean;
+      monthly_ai_budget_usd?: number;
       gemini_api_key_encrypted?: string | null;
       tavily_api_key_encrypted?: string | null;
       email_api_key_encrypted?: string | null;
     }
   ): Promise<UserSettingsPublic>;
+
+  // Universal Providers, Usage & Discovery Runs
+  listProviderConfigs(organizationId: string, category?: ProviderCategory): Promise<ProviderConfigPublic[]>;
+  listExecutableProviders(
+    organizationId: string,
+    category: ProviderCategory,
+    preferredProvider?: string
+  ): Promise<ExecutableProviderConfig[]>;
+  getExecutableProviderById(organizationId: string, id: string): Promise<ExecutableProviderConfig | null>;
+  createProviderConfig(input: CreateProviderInput): Promise<ProviderConfigPublic>;
+  updateProviderConfig(
+    organizationId: string,
+    id: string,
+    patch: UpdateProviderPatch
+  ): Promise<ProviderConfigPublic | null>;
+  deleteProviderConfig(organizationId: string, id: string): Promise<boolean>;
+
+  logApiUsage(input: {
+    organization_id: string;
+    category: ProviderCategory;
+    provider_id?: string | null;
+    provider_type: string;
+    model?: string;
+    operation: ApiUsageLog["operation"];
+    status: ApiUsageLog["status"];
+    prompt_tokens?: number;
+    completion_tokens?: number;
+    requests_count?: number;
+    estimated_cost_usd?: number;
+    latency_ms?: number;
+    error_message?: string | null;
+  }): Promise<void>;
+  getMonthlyUsageSummary(organizationId: string): Promise<{
+    totalRequests: number;
+    totalCostUsd: number;
+    byProvider: ProviderUsageSummary[];
+    recentLogs: ApiUsageLog[];
+  }>;
+  getProviderMonthlyUsage(
+    organizationId: string,
+    providerId: string
+  ): Promise<{ requests: number; costUsd: number }>;
+
+  createDiscoveryRun(input: {
+    organization_id: string;
+    country: string;
+    industry: string;
+    keywords: string;
+    target_count: number;
+  }): Promise<DiscoveryRun>;
+  updateDiscoveryRun(
+    organizationId: string,
+    id: string,
+    patch: Partial<
+      Pick<
+        DiscoveryRun,
+        | "stage"
+        | "stages_json"
+        | "discovered_raw_count"
+        | "verified_websites_count"
+        | "qualified_count"
+        | "unqualified_count"
+        | "duplicates_skipped"
+        | "providers_used_json"
+        | "status"
+        | "error_message"
+      >
+    >
+  ): Promise<DiscoveryRun | null>;
+  listDiscoveryRuns(organizationId: string, limit?: number): Promise<DiscoveryRun[]>;
 
   // Background Jobs
   listJobs(organizationId: string, limit?: number): Promise<BackgroundJob[]>;

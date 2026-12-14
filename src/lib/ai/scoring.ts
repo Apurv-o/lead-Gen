@@ -1,74 +1,131 @@
-import { TARGET_INDUSTRIES } from "../constants";
-import { scoreToClassification, scoreToTier } from "../crypto";
-import type { Lead, ScoreClassification, ScoreTier, WebsiteSignals } from "../types";
+import { QUALIFIED_MINIMUM_SCORE, TARGET_INDUSTRIES } from "../constants";
+import { scoreToClassification, scoreToTier } from "../format";
+import type {
+  ConfidenceLevel,
+  Lead,
+  ScoreBreakdown,
+  ScoreClassification,
+  ScoreTier,
+  VerificationStatus,
+  WebsiteSignals,
+} from "../types";
 
-export interface ScoreComponents {
-  industry_relevance_score: number; // 0 - 25
-  technology_opportunity_score: number; // 0 - 25
-  software_requirement_score: number; // 0 - 20
-  growth_signals_score: number; // 0 - 15
-  contact_availability_score: number; // 0 - 15
-}
-
-export interface NormalizedScoreResult extends ScoreComponents {
+export interface NormalizedScoreResult extends ScoreBreakdown {
   total_score: number;
   classification: ScoreClassification;
   score_tier: ScoreTier;
+  verification_status: VerificationStatus;
+  confidence_level: ConfidenceLevel;
+  rejection_reason: string;
   explanation: string;
 }
 
 export const SCORE_DISCLAIMER =
-  "A lead score is a prioritization signal based on public fit indicators, not proof of purchase intent.";
-
-export function clampScoreComponents(raw: Partial<ScoreComponents>, explanation: string): NormalizedScoreResult {
-  const industry_relevance_score = clamp(raw.industry_relevance_score ?? 0, 0, 25);
-  const technology_opportunity_score = clamp(raw.technology_opportunity_score ?? 0, 0, 25);
-  const software_requirement_score = clamp(raw.software_requirement_score ?? 0, 0, 20);
-  const growth_signals_score = clamp(raw.growth_signals_score ?? 0, 0, 15);
-  const contact_availability_score = clamp(raw.contact_availability_score ?? 0, 0, 15);
-
-  const total_score =
-    industry_relevance_score +
-    technology_opportunity_score +
-    software_requirement_score +
-    growth_signals_score +
-    contact_availability_score;
-
-  return {
-    industry_relevance_score,
-    technology_opportunity_score,
-    software_requirement_score,
-    growth_signals_score,
-    contact_availability_score,
-    total_score,
-    classification: scoreToClassification(total_score),
-    score_tier: scoreToTier(total_score),
-    explanation: explanation.trim(),
-  };
-}
+  "A lead score is an evidence-based prioritization signal grounded in verified public business signals, not proof of purchase intent.";
 
 function clamp(n: number, min: number, max: number): number {
   if (!Number.isFinite(n)) return min;
   return Math.max(min, Math.min(max, Math.round(n)));
 }
 
-export function computeContactAvailabilityPoints(input: {
+export function computeInfoCompletenessPoints(input: {
+  websiteFetched: boolean;
+  description?: string | null;
   publicEmail?: string | null;
   publicPhone?: string | null;
   contactPage?: string | null;
   hasContactForm?: boolean;
 }): number {
   let pts = 0;
-  if (input.publicEmail) pts += 8;
-  if (input.contactPage) pts += 4;
-  if (input.publicPhone) pts += 2;
-  if (input.hasContactForm) pts += 1;
-  return clamp(pts, 0, 15);
+  if (input.websiteFetched) pts += 3;
+  if (input.description && input.description.trim().length >= 50) pts += 2;
+  if (input.publicEmail) pts += 3;
+  if (input.contactPage || input.hasContactForm) pts += 1;
+  if (input.publicPhone) pts += 1;
+  return clamp(pts, 0, 10);
 }
 
 /**
- * Computes a transparent heuristic baseline purely from observed website signals and metadata
- * when Gemini AI is not configured or hasn't run yet. Clearly tagged score_source='heuristic_baseline'.
+ * Strict evidence-based clamping and qualification gate:
+ * - Service fit: 0-25
+ * - Verified website/tech problems: 0-25
+ * - Business growth & potential: 0-20
+ * - Likelihood of needing Aurvon services: 0-20
+ * - Quality & completeness of public business info: 0-10
+ *
+ * If evidence is insufficient (website unreachable or very thin public evidence),
+ * the lead is marked 'unverified', capped strictly below 80, and NOT qualified.
+ */
+export function evaluateAndClampScore(input: {
+  raw: Partial<ScoreBreakdown>;
+  explanation: string;
+  hasVerifiedEvidence: boolean;
+  confidenceLevel: ConfidenceLevel;
+  insufficientReason?: string;
+}): NormalizedScoreResult {
+  const service_fit_score = clamp(input.raw.service_fit_score ?? 0, 0, 25);
+  let verified_problems_score = clamp(input.raw.verified_problems_score ?? 0, 0, 25);
+  const growth_potential_score = clamp(input.raw.growth_potential_score ?? 0, 0, 20);
+  let service_need_score = clamp(input.raw.service_need_score ?? 0, 0, 20);
+  const info_completeness_score = clamp(input.raw.info_completeness_score ?? 0, 0, 10);
+
+  let verification_status: VerificationStatus = input.hasVerifiedEvidence ? "verified" : "unverified";
+  let confidence_level: ConfidenceLevel = input.hasVerifiedEvidence ? input.confidenceLevel : "low";
+  let rejection_reason = "";
+
+  // Never manufacture problems or inflate scores when evidence is missing
+  if (!input.hasVerifiedEvidence) {
+    verified_problems_score = Math.min(verified_problems_score, 6);
+    service_need_score = Math.min(service_need_score, 8);
+    rejection_reason =
+      input.insufficientReason ||
+      "Insufficient verified website or public business evidence to qualify.";
+  }
+
+  let total_score =
+    service_fit_score +
+    verified_problems_score +
+    growth_potential_score +
+    service_need_score +
+    info_completeness_score;
+
+  // Hard cap: unverified leads cannot qualify at 80+
+  if (!input.hasVerifiedEvidence && total_score >= QUALIFIED_MINIMUM_SCORE) {
+    total_score = 59;
+  }
+
+  if (verification_status === "verified" && total_score < QUALIFIED_MINIMUM_SCORE) {
+    if (total_score < 60) {
+      verification_status = "rejected";
+      rejection_reason =
+        rejection_reason ||
+        `Scored ${total_score}/100 (below 60 Unqualified threshold) based on verified evidence.`;
+    } else {
+      rejection_reason =
+        rejection_reason ||
+        `Scored ${total_score}/100 (Potential 60-79; below strict ${QUALIFIED_MINIMUM_SCORE}+ qualification threshold).`;
+    }
+  }
+
+  return {
+    service_fit_score,
+    verified_problems_score,
+    growth_potential_score,
+    service_need_score,
+    info_completeness_score,
+    total_score,
+    classification: scoreToClassification(total_score),
+    score_tier: scoreToTier(total_score),
+    verification_status,
+    confidence_level,
+    rejection_reason,
+    explanation: input.explanation.trim(),
+  };
+}
+
+/**
+ * Deterministic evidence-only baseline when no AI provider is enabled or reachable.
+ * Never inflates scores to 80+ without verified multi-factor evidence.
  */
 export function computeDeterministicBaselineScore(input: {
   industry: string;
@@ -78,43 +135,57 @@ export function computeDeterministicBaselineScore(input: {
   contactPage?: string | null;
   signals: WebsiteSignals;
 }): NormalizedScoreResult {
+  const hasVerifiedEvidence = Boolean(
+    input.signals.fetched && (input.signals.text_length ?? 0) >= 180
+  );
+
   const isTargetIndustry = TARGET_INDUSTRIES.some(
     (t) => t.toLowerCase() === input.industry.toLowerCase()
   );
-  const industryPts = isTargetIndustry ? 18 : 11;
+  const serviceFit = isTargetIndustry ? 18 : 11;
 
-  let techPts = 8;
+  let problemsPts = 0;
+  let needPts = 6;
   const reasons: string[] = [];
+
   if (!input.signals.fetched) {
-    techPts = 10;
-    reasons.push(`Website fetch status: ${input.signals.fetch_status} (requires manual verification)`);
+    reasons.push(`Website unreachable or restricted (${input.signals.fetch_status})`);
   } else {
     if (input.signals.https === false) {
-      techPts += 6;
-      reasons.push("Website observed over HTTP instead of HTTPS");
+      problemsPts += 7;
+      needPts += 4;
+      reasons.push("Site served over insecure HTTP instead of HTTPS");
     }
     if (input.signals.has_viewport_meta === false) {
-      techPts += 5;
-      reasons.push("No viewport meta tag detected in homepage HTML");
+      problemsPts += 6;
+      needPts += 3;
+      reasons.push("Missing responsive mobile viewport meta tag");
     }
-    if ((input.signals.detected_cms_or_stack || []).some((s) => /wordpress|wix|jquery|bootstrap/i.test(s))) {
-      techPts += 4;
-      reasons.push(`Detected stack: ${(input.signals.detected_cms_or_stack || []).join(", ")}`);
+    if ((input.signals.legacy_html_indicators || []).length > 0) {
+      problemsPts += 5;
+      needPts += 3;
+      reasons.push(`Legacy indicators: ${(input.signals.legacy_html_indicators || []).join(", ")}`);
+    }
+    if ((input.signals.response_time_ms || 0) > 2500) {
+      problemsPts += 4;
+      reasons.push(`Slow initial HTML response (${input.signals.response_time_ms}ms)`);
+    }
+    if (!input.signals.has_booking_or_portal_signal) {
+      problemsPts += 3;
+      needPts += 3;
+      reasons.push("No online booking or client portal detected on homepage");
+    }
+    if (input.signals.has_manual_process_signal) {
+      problemsPts += 4;
+      needPts += 4;
+      reasons.push("Manual intake cues observed (PDF/print/fax/call-only workflow)");
     }
   }
 
-  let softwarePts = 8;
-  if (input.signals.fetched && !input.signals.has_booking_or_portal_signal) {
-    softwarePts += 5;
-    reasons.push("No public booking or client portal link detected on homepage");
-  }
-  if (input.signals.fetched && !input.signals.has_contact_form) {
-    softwarePts += 2;
-    reasons.push("No HTML contact form observed on homepage");
-  }
-
-  const growthPts = input.description && input.description.length > 80 ? 8 : 5;
-  const contactPts = computeContactAvailabilityPoints({
+  const growthPts = input.description && input.description.length > 100 ? 11 : 6;
+  const infoPts = computeInfoCompletenessPoints({
+    websiteFetched: input.signals.fetched,
+    description: input.description,
     publicEmail: input.publicEmail,
     publicPhone: input.publicPhone,
     contactPage: input.contactPage,
@@ -122,21 +193,26 @@ export function computeDeterministicBaselineScore(input: {
   });
 
   const explanation = [
-    "Deterministic baseline from observed public signals (Gemini AI analysis not yet run).",
+    "Deterministic baseline from observed public signals (AI deep analysis not run).",
     ...reasons,
     SCORE_DISCLAIMER,
   ].join(" ");
 
-  return clampScoreComponents(
-    {
-      industry_relevance_score: industryPts,
-      technology_opportunity_score: techPts,
-      software_requirement_score: softwarePts,
-      growth_signals_score: growthPts,
-      contact_availability_score: contactPts,
+  return evaluateAndClampScore({
+    raw: {
+      service_fit_score: serviceFit,
+      verified_problems_score: problemsPts,
+      growth_potential_score: growthPts,
+      service_need_score: needPts,
+      info_completeness_score: infoPts,
     },
-    explanation
-  );
+    explanation,
+    hasVerifiedEvidence,
+    confidenceLevel: hasVerifiedEvidence ? "medium" : "low",
+    insufficientReason: hasVerifiedEvidence
+      ? undefined
+      : `Website fetch status: ${input.signals.fetch_status} (${input.signals.blocked_reason || "insufficient verified text"})`,
+  });
 }
 
 export function formatScoreReportLine(lead: Pick<Lead, "lead_score">): string {

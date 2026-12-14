@@ -62,7 +62,7 @@ export default function AnalyticsPage() {
                     <tr>
                       <th className="px-4 py-2.5">Country</th>
                       <th className="px-4 py-2.5">Leads</th>
-                      <th className="px-4 py-2.5">Qualified (65+)</th>
+                      <th className="px-4 py-2.5">Qualified (80+ Verified)</th>
                       <th className="px-4 py-2.5">Contacted+</th>
                     </tr>
                   </thead>

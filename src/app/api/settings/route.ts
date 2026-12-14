@@ -50,6 +50,9 @@ export async function PUT(req: Request) {
     if (d.require_human_approval !== undefined) patch.require_human_approval = d.require_human_approval;
     if (d.compliance_lawful_basis !== undefined) patch.compliance_lawful_basis = d.compliance_lawful_basis;
     if (d.physical_address !== undefined) patch.physical_address = d.physical_address;
+    if (d.research_cache_days !== undefined) patch.research_cache_days = d.research_cache_days;
+    if (d.enable_cheap_screening !== undefined) patch.enable_cheap_screening = d.enable_cheap_screening;
+    if (d.monthly_ai_budget_usd !== undefined) patch.monthly_ai_budget_usd = d.monthly_ai_budget_usd;
 
     if (d.clear_gemini_api_key) patch.gemini_api_key_encrypted = null;
     else if (d.gemini_api_key && d.gemini_api_key.trim()) {

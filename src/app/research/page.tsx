@@ -65,10 +65,10 @@ export default function AiResearchPage() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Analysis failed.");
       pushToast({
-        title: data.aiUsed ? "Gemini AI Research Complete" : "Observed Website Diagnostics Saved",
+        title: data.aiUsed ? "AI Research Complete" : "Observed Website Diagnostics Saved",
         description: data.aiUsed
           ? `Score: ${data.scoreRecord.total_score}/100 (${data.scoreRecord.classification})`
-          : "Configure GEMINI_API_KEY in Settings for full AI analysis.",
+          : "Configure an AI provider in Settings for full opportunity analysis.",
         variant: data.aiUsed ? "success" : "info",
       });
       await loadAll();
@@ -86,7 +86,7 @@ export default function AiResearchPage() {
   return (
     <AppShell
       title="AI Website Intelligence"
-      subtitle="Structured Gemini research distinguishing observed public website facts from AI-generated opportunity hypotheses."
+      subtitle="Structured universal AI research distinguishing observed public website facts from hypotheses."
       actions={
         <div className="flex flex-wrap items-center gap-2">
           <select

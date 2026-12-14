@@ -1,6 +1,6 @@
 import { LEAD_STATUS_LABELS } from "@/lib/constants";
 import { scoreToClassification } from "@/lib/format";
-import type { LeadStatus } from "@/lib/types";
+import type { ConfidenceLevel, LeadStatus, VerificationStatus } from "@/lib/types";
 
 const STATUS_STYLES: Record<LeadStatus, string> = {
   new: "bg-slate-100 text-slate-700 border-slate-300",
@@ -30,21 +30,50 @@ export function StatusBadge({ status }: { status: LeadStatus }) {
 export function ScoreBadge({ score }: { score: number }) {
   const label = scoreToClassification(score);
   const style =
-    score >= 80
+    score >= 90
       ? "bg-[#092B2B] text-[#F4F0E5] border-[#092B2B]"
-      : score >= 65
-        ? "bg-emerald-50 text-emerald-800 border-emerald-200"
-        : score >= 40
+      : score >= 80
+        ? "bg-emerald-700 text-white border-emerald-700"
+        : score >= 60
           ? "bg-amber-50 text-amber-800 border-amber-200"
           : "bg-stone-100 text-stone-600 border-stone-300";
 
   return (
     <span
-      title={`${score}/100 — ${label} (prioritization signal, not proof of purchase intent)`}
+      title={`${score}/100 — ${label} (evidence-based prioritization signal)`}
       className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 font-mono text-xs font-medium tabular-nums ${style}`}
     >
       <span>{score}</span>
-      <span className="opacity-75">· {label}</span>
+      <span className="opacity-80">· {label}</span>
+    </span>
+  );
+}
+
+export function VerificationBadge({
+  status,
+  confidence,
+}: {
+  status?: VerificationStatus;
+  confidence?: ConfidenceLevel;
+}) {
+  const safeStatus: VerificationStatus = status || "unverified";
+  const styles: Record<VerificationStatus, string> = {
+    verified: "bg-emerald-50 text-emerald-800 border-emerald-200",
+    unverified: "bg-amber-50 text-amber-800 border-amber-200",
+    rejected: "bg-red-50 text-red-700 border-red-200",
+  };
+  const labels: Record<VerificationStatus, string> = {
+    verified: "Verified",
+    unverified: "Unverified",
+    rejected: "Rejected",
+  };
+  return (
+    <span
+      title={confidence ? `Confidence: ${confidence}` : undefined}
+      className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium ${styles[safeStatus]}`}
+    >
+      {labels[safeStatus]}
+      {confidence ? <span className="opacity-70">({confidence})</span> : null}
     </span>
   );
 }

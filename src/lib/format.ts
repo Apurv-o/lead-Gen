@@ -28,15 +28,15 @@ export function normalizeDomain(raw: string): string {
 }
 
 export function scoreToTier(score: number): ScoreTier {
-  if (score >= 80) return "high_priority";
-  if (score >= 65) return "qualified";
-  if (score >= 40) return "potential";
-  return "low_priority";
+  if (score >= 90) return "excellent";
+  if (score >= 80) return "high_quality";
+  if (score >= 60) return "potential";
+  return "unqualified";
 }
 
 export function scoreToClassification(score: number): ScoreClassification {
-  if (score >= 80) return "High priority";
-  if (score >= 65) return "Qualified";
-  if (score >= 40) return "Potential";
-  return "Low priority";
+  if (score >= 90) return "Excellent";
+  if (score >= 80) return "High quality";
+  if (score >= 60) return "Potential";
+  return "Unqualified";
 }

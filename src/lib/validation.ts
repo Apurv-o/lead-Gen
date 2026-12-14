@@ -8,12 +8,19 @@ export const discoverInputSchema = z.object({
   industry: z.string().trim().min(2).max(120),
   businessType: z.string().trim().max(120).optional().default(""),
   companySize: z.string().trim().max(80).optional().default(""),
-  websiteAvailability: z.enum(["any", "has_website", "needs_upgrade"]).optional().default("any"),
-  minScore: z.coerce.number().int().min(0).max(100).optional().default(0),
+  websiteAvailability: z.enum(["any", "has_website", "needs_upgrade"]).optional().default("has_website"),
+  minScore: z.coerce.number().int().min(0).max(100).optional().default(80),
   techRequirements: z.string().trim().max(250).optional().default(""),
-  maxResults: z.coerce.number().int().min(1).max(12).optional().default(6),
+  strategies: z.array(z.string()).optional().default([]),
+  targetCount: z.coerce.number().int().min(1).max(25).optional().default(6),
+  maxResults: z.coerce.number().int().min(1).max(25).optional(),
   runAiResearch: z.boolean().optional().default(true),
-  searchProvider: z.enum(["tavily"]).optional().default("tavily"),
+  useCheapScreening: z.boolean().optional().default(true),
+  forceRefresh: z.boolean().optional().default(false),
+  searchProvider: z
+    .enum(["auto", "tavily", "brave", "serpapi", "google_cse", "exa", "custom_search"])
+    .optional()
+    .default("auto"),
 });
 
 export const createLeadSchema = z.object({
@@ -53,12 +60,58 @@ export const updateLeadSchema = z.object({
 });
 
 export const manualScoreOverrideSchema = z.object({
-  industry_relevance_score: z.coerce.number().int().min(0).max(25),
-  technology_opportunity_score: z.coerce.number().int().min(0).max(25),
-  software_requirement_score: z.coerce.number().int().min(0).max(20),
-  growth_signals_score: z.coerce.number().int().min(0).max(15),
-  contact_availability_score: z.coerce.number().int().min(0).max(15),
+  service_fit_score: z.coerce.number().int().min(0).max(25),
+  verified_problems_score: z.coerce.number().int().min(0).max(25),
+  growth_potential_score: z.coerce.number().int().min(0).max(20),
+  service_need_score: z.coerce.number().int().min(0).max(20),
+  info_completeness_score: z.coerce.number().int().min(0).max(10),
   override_reason: z.string().trim().min(3, "Provide a brief audit reason for the score adjustment.").max(500),
+});
+
+export const providerCreateSchema = z.object({
+  category: z.enum(["ai", "search"]),
+  provider_type: z.enum([
+    "gemini",
+    "openai",
+    "anthropic",
+    "deepseek",
+    "openrouter",
+    "groq",
+    "mistral",
+    "custom_openai",
+    "tavily",
+    "brave",
+    "serpapi",
+    "google_cse",
+    "exa",
+    "custom_search",
+  ]),
+  label: z.string().trim().min(2, "Provider label is required.").max(120),
+  is_enabled: z.boolean().optional().default(true),
+  priority_role: z.enum(["primary", "fallback", "secondary", "disabled"]).default("fallback"),
+  priority_order: z.coerce.number().int().min(1).max(100).optional().default(10),
+  model: z.string().trim().max(150).optional().default(""),
+  screening_model: z.string().trim().max(150).optional().default(""),
+  base_url: z.string().trim().max(400).optional().default(""),
+  extra_config_json: z.record(z.string(), z.unknown()).optional().default({}),
+  api_key: z.string().trim().max(1000).optional(),
+  monthly_request_limit: z.coerce.number().int().min(0).max(1_000_000).optional().default(1000),
+  monthly_budget_usd: z.coerce.number().min(0).max(100000).optional().default(25),
+});
+
+export const providerUpdateSchema = z.object({
+  label: z.string().trim().min(2).max(120).optional(),
+  is_enabled: z.boolean().optional(),
+  priority_role: z.enum(["primary", "fallback", "secondary", "disabled"]).optional(),
+  priority_order: z.coerce.number().int().min(1).max(100).optional(),
+  model: z.string().trim().max(150).optional(),
+  screening_model: z.string().trim().max(150).optional(),
+  base_url: z.string().trim().max(400).optional(),
+  extra_config_json: z.record(z.string(), z.unknown()).optional(),
+  api_key: z.string().trim().max(1000).optional(),
+  clear_api_key: z.boolean().optional(),
+  monthly_request_limit: z.coerce.number().int().min(0).max(1_000_000).optional(),
+  monthly_budget_usd: z.coerce.number().min(0).max(100000).optional(),
 });
 
 export const generateDraftSchema = z.object({
@@ -102,6 +155,9 @@ export const settingsUpdateSchema = z.object({
   require_human_approval: z.boolean().optional(),
   compliance_lawful_basis: z.string().trim().max(500).optional(),
   physical_address: z.string().trim().max(500).optional(),
+  research_cache_days: z.coerce.number().int().min(0).max(90).optional(),
+  enable_cheap_screening: z.boolean().optional(),
+  monthly_ai_budget_usd: z.coerce.number().min(0).max(10000).optional(),
   gemini_api_key: z.string().trim().max(500).optional(),
   tavily_api_key: z.string().trim().max(500).optional(),
   email_api_key: z.string().trim().max(2000).optional(),

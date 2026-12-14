@@ -45,12 +45,61 @@ export const COMPANY_SIZES = [
 ] as const;
 
 export const AURVON_SERVICES = [
-  "Website Development",
-  "Custom Web Applications",
+  "Website Development and Redesign",
+  "Custom Software Development",
   "SaaS Development",
-  "Software Development",
+  "Web Application Development",
   "UI/UX Design",
-  "Business Automation",
+  "Business Workflow Automation",
+  "CRM and Dashboard Development",
+] as const;
+
+export const DISCOVERY_STRATEGIES = [
+  {
+    id: "outdated_websites",
+    label: "Outdated websites",
+    queryHint: "website redesign legacy site",
+  },
+  {
+    id: "poor_mobile",
+    label: "Poor mobile experience",
+    queryHint: "non-responsive mobile experience",
+  },
+  {
+    id: "no_online_booking",
+    label: "Missing online booking or inquiry system",
+    queryHint: "appointments call to book inquiry form",
+  },
+  {
+    id: "manual_processes",
+    label: "Manual business processes",
+    queryHint: "download pdf form fax manual quote",
+  },
+  {
+    id: "no_customer_portal",
+    label: "No customer or client portal",
+    queryHint: "client services document intake onboarding",
+  },
+  {
+    id: "poor_performance",
+    label: "Poor website performance",
+    queryHint: "slow website legacy CMS",
+  },
+  {
+    id: "custom_dashboards",
+    label: "Needs custom dashboards & CRM",
+    queryHint: "reporting operations scheduling management",
+  },
+  {
+    id: "outdated_infrastructure",
+    label: "Outdated digital infrastructure",
+    queryHint: "legacy digital system http wordpress",
+  },
+  {
+    id: "growing_saas_needs",
+    label: "Growing companies needing SaaS / custom apps",
+    queryHint: "growing team multi-location scaling operations",
+  },
 ] as const;
 
 export const LEAD_STATUSES = [
@@ -123,13 +172,144 @@ export function normalizeGeminiModel(raw?: string | null): string {
   return DEFAULT_GEMINI_MODEL;
 }
 
+export const AI_PROVIDER_CATALOG = [
+  {
+    id: "gemini",
+    name: "Google Gemini",
+    defaultBaseUrl: "https://generativelanguage.googleapis.com",
+    defaultModel: "gemini-3.8-flash",
+    defaultScreeningModel: "gemini-3.1-flash-lite",
+    models: [...GEMINI_MODELS],
+    requiresBaseUrl: false,
+  },
+  {
+    id: "openai",
+    name: "OpenAI",
+    defaultBaseUrl: "https://api.openai.com/v1",
+    defaultModel: "gpt-4o",
+    defaultScreeningModel: "gpt-4o-mini",
+    models: ["gpt-4o", "gpt-4o-mini", "gpt-4.1", "gpt-4.1-mini", "gpt-4.1-nano"],
+    requiresBaseUrl: false,
+  },
+  {
+    id: "anthropic",
+    name: "Anthropic Claude",
+    defaultBaseUrl: "https://api.anthropic.com/v1",
+    defaultModel: "claude-3-7-sonnet-latest",
+    defaultScreeningModel: "claude-3-5-haiku-latest",
+    models: ["claude-3-7-sonnet-latest", "claude-3-5-sonnet-latest", "claude-3-5-haiku-latest"],
+    requiresBaseUrl: false,
+  },
+  {
+    id: "deepseek",
+    name: "DeepSeek",
+    defaultBaseUrl: "https://api.deepseek.com/v1",
+    defaultModel: "deepseek-chat",
+    defaultScreeningModel: "deepseek-chat",
+    models: ["deepseek-chat", "deepseek-reasoner"],
+    requiresBaseUrl: false,
+  },
+  {
+    id: "openrouter",
+    name: "OpenRouter",
+    defaultBaseUrl: "https://openrouter.ai/api/v1",
+    defaultModel: "google/gemini-2.5-flash",
+    defaultScreeningModel: "meta-llama/llama-3.1-8b-instruct",
+    models: [
+      "google/gemini-2.5-flash",
+      "openai/gpt-4o-mini",
+      "anthropic/claude-3.5-haiku",
+      "deepseek/deepseek-chat",
+      "meta-llama/llama-3.1-8b-instruct",
+    ],
+    requiresBaseUrl: false,
+  },
+  {
+    id: "groq",
+    name: "Groq",
+    defaultBaseUrl: "https://api.groq.com/openai/v1",
+    defaultModel: "llama-3.3-70b-versatile",
+    defaultScreeningModel: "llama-3.1-8b-instant",
+    models: ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "mixtral-8x7b-32768"],
+    requiresBaseUrl: false,
+  },
+  {
+    id: "mistral",
+    name: "Mistral",
+    defaultBaseUrl: "https://api.mistral.ai/v1",
+    defaultModel: "mistral-large-latest",
+    defaultScreeningModel: "mistral-small-latest",
+    models: ["mistral-large-latest", "mistral-medium-latest", "mistral-small-latest"],
+    requiresBaseUrl: false,
+  },
+  {
+    id: "custom_openai",
+    name: "Custom OpenAI-Compatible",
+    defaultBaseUrl: "",
+    defaultModel: "gpt-4o-mini",
+    defaultScreeningModel: "gpt-4o-mini",
+    models: [],
+    requiresBaseUrl: true,
+  },
+] as const;
+
+export const SEARCH_PROVIDER_CATALOG = [
+  {
+    id: "tavily",
+    name: "Tavily Search",
+    defaultBaseUrl: "https://api.tavily.com/search",
+    requiresBaseUrl: false,
+    extraFieldLabel: null,
+  },
+  {
+    id: "brave",
+    name: "Brave Search",
+    defaultBaseUrl: "https://api.search.brave.com/res/v1/web/search",
+    requiresBaseUrl: false,
+    extraFieldLabel: null,
+  },
+  {
+    id: "serpapi",
+    name: "SerpAPI",
+    defaultBaseUrl: "https://serpapi.com/search.json",
+    requiresBaseUrl: false,
+    extraFieldLabel: null,
+  },
+  {
+    id: "google_cse",
+    name: "Google Custom Search",
+    defaultBaseUrl: "https://www.googleapis.com/customsearch/v1",
+    requiresBaseUrl: false,
+    extraFieldLabel: "Search Engine ID (cx)",
+  },
+  {
+    id: "exa",
+    name: "Exa Search",
+    defaultBaseUrl: "https://api.exa.ai/search",
+    requiresBaseUrl: false,
+    extraFieldLabel: null,
+  },
+  {
+    id: "custom_search",
+    name: "Custom Search Endpoint",
+    defaultBaseUrl: "",
+    requiresBaseUrl: true,
+    extraFieldLabel: "Header Name (optional, default Authorization)",
+  },
+] as const;
+
 export const DEFAULT_FOLLOW_UP_INTERVALS = [1, 4, 8, 14];
 
 export const SCORE_BANDS = {
-  HIGH_PRIORITY_MIN: 80,
-  QUALIFIED_MIN: 65,
-  POTENTIAL_MIN: 40,
+  EXCELLENT_MIN: 90,
+  HIGH_QUALITY_MIN: 80,
+  POTENTIAL_MIN: 60,
+  // Legacy aliases kept for backwards compatibility
+  HIGH_PRIORITY_MIN: 90,
+  QUALIFIED_MIN: 80,
 } as const;
+
+export const QUALIFIED_MINIMUM_SCORE = 80;
 
 export const EXCLUDED_DIRECTORY_DOMAINS = [
   "linkedin.com",
@@ -150,6 +330,8 @@ export const EXCLUDED_DIRECTORY_DOMAINS = [
   "trustpilot.com",
   "glassdoor.com",
   "indeed.com",
+  "ziprecruiter.com",
+  "monster.com",
   "bbb.org",
   "bloomberg.com",
   "zoominfo.com",
@@ -167,6 +349,22 @@ export const EXCLUDED_DIRECTORY_DOMAINS = [
   "houzz.com",
   "healthgrades.com",
   "zocdoc.com",
+  "forbes.com",
+  "businessinsider.com",
+  "bark.com",
+  "expertise.com",
+  "upcity.com",
+  "designrush.com",
+  "goodfirms.co",
+  "sortlist.com",
+  "kompass.com",
+  "manta.com",
+  "hotfrog.com",
+  "alignable.com",
+  "chamberofcommerce.com",
+  "lever.co",
+  "greenhouse.io",
+  "myworkdayjobs.com",
 ];
 
 export const JURISDICTION_COMPLIANCE_NOTES: Record<string, string> = {

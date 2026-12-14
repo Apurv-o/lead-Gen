@@ -5,7 +5,7 @@ import { useState } from "react";
 import { ArrowUpRight, Bot, Check, Copy, Mail, RefreshCw, Sparkles, X } from "lucide-react";
 import { EMAIL_STYLES, LEAD_STATUSES, LEAD_STATUS_LABELS } from "@/lib/constants";
 import type { EmailStyle, Lead, LeadStatus } from "@/lib/types";
-import { ScoreBadge, StatusBadge } from "../ui/StatusBadge";
+import { ScoreBadge, StatusBadge, VerificationBadge } from "../ui/StatusBadge";
 import { useToast } from "../ui/ToastProvider";
 
 export function LeadDrawer({
@@ -291,12 +291,31 @@ export function LeadDrawer({
             {lead.description || "No business description captured yet."}
           </p>
           <div className="mt-3 border-t border-[#EAE4D6] pt-3">
-            <div className="text-xs font-semibold uppercase tracking-wide text-[#E87543]">
-              Potential Opportunity
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-semibold uppercase tracking-wide text-[#E87543]">
+                Verified Opportunity &amp; Service Fit
+              </div>
+              <VerificationBadge status={lead.verification_status} confidence={lead.confidence_level} />
             </div>
-            <p className="mt-1 text-sm leading-6 text-[#172424]">
-              {lead.opportunity_summary || "Run research to evaluate software and automation fit."}
+            {lead.recommended_service && (
+              <div className="mt-1.5 text-xs font-medium text-[#092B2B]">
+                Recommended Service: {lead.recommended_service}
+              </div>
+            )}
+            {lead.specific_problem && (
+              <div className="mt-1 text-xs text-[#536360]">
+                <span className="font-semibold text-[#172424]">Observed Issue:</span> {lead.specific_problem}
+              </div>
+            )}
+            <p className="mt-1.5 text-sm leading-6 text-[#172424]">
+              {lead.evidence_summary || lead.opportunity_summary || "Run research to verify website and software fit."}
             </p>
+            {(lead.ai_provider_used || lead.last_researched_at) && (
+              <div className="mt-2 text-[11px] text-[#536360]">
+                Provider: {lead.ai_provider_used || "none"} {lead.ai_model_used ? `(${lead.ai_model_used})` : ""}
+                {lead.last_researched_at ? ` · Researched ${lead.last_researched_at.slice(0, 10)}` : ""}
+              </div>
+            )}
           </div>
         </div>
 
@@ -338,7 +357,7 @@ export function LeadDrawer({
                   onChange={(e) => setUseAi(e.target.checked)}
                   className="accent-[#E87543]"
                 />
-                Use Gemini AI
+                Use AI Provider (Auto Fallback)
               </label>
               <select
                 value={style}

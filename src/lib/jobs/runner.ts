@@ -1,4 +1,4 @@
-import { generateEmailWithGemini, renderTemplateDraft } from "../ai/gemini";
+import { generateEmailWithAi, renderTemplateDraft } from "../ai/gemini";
 import type { DatabaseRepository } from "../db/repository";
 import { fetchRecentGmailSenders } from "../email/gmail";
 import { dispatchOutreachMessage, recordOutreachOutcome } from "../pipeline/outreach";
@@ -60,7 +60,7 @@ async function executeJob(repo: DatabaseRepository, job: BackgroundJob): Promise
     const followUps = await repo.listFollowUps(orgId, "scheduled");
     const now = new Date().toISOString();
     const settings = await repo.getSettings(orgId);
-    const secrets = await repo.getResolvedSecrets(orgId);
+    const aiProviders = await repo.listExecutableProviders(orgId, "ai");
     const templates = await repo.listEmailTemplates(orgId);
     const followUpTpl = templates.find((t) => t.category === "follow_up") || templates[0];
 
@@ -106,10 +106,10 @@ async function executeJob(repo: DatabaseRepository, job: BackgroundJob): Promise
       let subject = `Following up — ${lead.company_name}`;
       let body = "";
 
-      if (secrets.geminiApiKey) {
-        const draft = await generateEmailWithGemini({
-          apiKey: secrets.geminiApiKey,
-          model: settings.gemini_model,
+      if (aiProviders.length > 0) {
+        const draft = await generateEmailWithAi({
+          repo,
+          organizationId: orgId,
           lead,
           research,
           style,

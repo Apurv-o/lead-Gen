@@ -3,9 +3,13 @@ import fs from "node:fs";
 import path from "node:path";
 import type { DatabaseSync as DatabaseSyncType } from "node:sqlite";
 import {
+  AI_PROVIDER_CATALOG,
   DEFAULT_FOLLOW_UP_INTERVALS,
   DEFAULT_GEMINI_MODEL,
   normalizeGeminiModel,
+  QUALIFIED_MINIMUM_SCORE,
+  SCORE_BANDS,
+  SEARCH_PROVIDER_CATALOG,
   TARGET_COUNTRIES,
   TARGET_INDUSTRIES,
 } from "../constants";
@@ -18,11 +22,15 @@ import {
 } from "../crypto";
 import type {
   ActivityLog,
+  AiProviderType,
+  ApiUsageLog,
   BackgroundJob,
   Campaign,
   CampaignLead,
   CampaignMetrics,
+  ConfidenceLevel,
   Contact,
+  DiscoveryRun,
   EmailEvent,
   EmailProviderType,
   EmailStyle,
@@ -34,15 +42,25 @@ import type {
   LeadStatus,
   OutreachMessage,
   OverviewStats,
+  ProviderCategory,
+  ProviderConfigPublic,
+  ProviderPriorityRole,
+  ProviderUsageSummary,
+  ScoreBreakdown,
+  SearchProviderType,
   SuppressionEntry,
   UserSettingsPublic,
+  VerificationStatus,
   WebsiteSignals,
 } from "../types";
 import type {
   AnalyticsSummary,
+  CreateProviderInput,
   DatabaseRepository,
+  ExecutableProviderConfig,
   LeadFilters,
   ResolvedSecrets,
+  UpdateProviderPatch,
   UpsertLeadInput,
   WorkspaceContext,
 } from "./repository";
@@ -62,6 +80,53 @@ function parseJson<T>(raw: unknown, fallback: T): T {
 
 function boolFromInt(val: unknown): boolean {
   return Boolean(Number(val));
+}
+
+function getEnvKeyForProvider(providerType: string): string | null {
+  switch (providerType) {
+    case "gemini":
+      return process.env.GEMINI_API_KEY?.trim() || null;
+    case "openai":
+      return process.env.OPENAI_API_KEY?.trim() || null;
+    case "anthropic":
+      return process.env.ANTHROPIC_API_KEY?.trim() || null;
+    case "deepseek":
+      return process.env.DEEPSEEK_API_KEY?.trim() || null;
+    case "openrouter":
+      return process.env.OPENROUTER_API_KEY?.trim() || null;
+    case "groq":
+      return process.env.GROQ_API_KEY?.trim() || null;
+    case "mistral":
+      return process.env.MISTRAL_API_KEY?.trim() || null;
+    case "custom_openai":
+      return process.env.CUSTOM_AI_API_KEY?.trim() || null;
+    case "tavily":
+      return process.env.TAVILY_API_KEY?.trim() || null;
+    case "brave":
+      return process.env.BRAVE_SEARCH_API_KEY?.trim() || null;
+    case "serpapi":
+      return process.env.SERPAPI_API_KEY?.trim() || null;
+    case "google_cse":
+      return process.env.GOOGLE_CSE_API_KEY?.trim() || null;
+    case "exa":
+      return process.env.EXA_API_KEY?.trim() || null;
+    case "custom_search":
+      return process.env.CUSTOM_SEARCH_API_KEY?.trim() || null;
+    default:
+      return null;
+  }
+}
+
+function ensureColumn(db: DatabaseSyncType, table: string, column: string, definition: string): void {
+  const cols = db.prepare(`pragma table_info(${table})`).all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === column)) {
+    db.exec(`alter table ${table} add column ${column} ${definition};`);
+  }
+}
+
+function monthStartIso(): string {
+  const d = new Date();
+  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1, 0, 0, 0, 0)).toISOString();
 }
 
 const DEFAULT_TEMPLATES: Array<{
@@ -437,12 +502,106 @@ async function openSqliteDb(): Promise<DatabaseSyncType> {
       updated_at text not null
     );
 
+    create table if not exists provider_configs (
+      id text primary key,
+      organization_id text not null references organizations(id) on delete cascade,
+      category text not null,
+      provider_type text not null,
+      label text not null,
+      is_enabled integer not null default 1,
+      priority_role text not null default 'secondary',
+      priority_order integer not null default 10,
+      model text not null default '',
+      screening_model text not null default '',
+      base_url text not null default '',
+      extra_config_json text not null default '{}',
+      api_key_encrypted text,
+      monthly_request_limit integer not null default 1000,
+      monthly_budget_usd real not null default 25.0,
+      last_tested_at text,
+      last_test_ok integer,
+      last_test_detail text not null default '',
+      created_at text not null,
+      updated_at text not null
+    );
+
+    create table if not exists api_usage_logs (
+      id text primary key,
+      organization_id text not null references organizations(id) on delete cascade,
+      category text not null,
+      provider_id text references provider_configs(id) on delete set null,
+      provider_type text not null,
+      model text not null default '',
+      operation text not null,
+      status text not null,
+      prompt_tokens integer not null default 0,
+      completion_tokens integer not null default 0,
+      requests_count integer not null default 1,
+      estimated_cost_usd real not null default 0,
+      latency_ms integer not null default 0,
+      error_message text,
+      created_at text not null,
+      updated_at text not null
+    );
+
+    create table if not exists discovery_runs (
+      id text primary key,
+      organization_id text not null references organizations(id) on delete cascade,
+      country text not null,
+      industry text not null,
+      keywords text not null,
+      target_count integer not null default 10,
+      stage text not null default 'queued',
+      stages_json text not null default '[]',
+      discovered_raw_count integer not null default 0,
+      verified_websites_count integer not null default 0,
+      qualified_count integer not null default 0,
+      unqualified_count integer not null default 0,
+      duplicates_skipped integer not null default 0,
+      providers_used_json text not null default '{}',
+      status text not null default 'running',
+      error_message text,
+      created_at text not null,
+      updated_at text not null
+    );
+
     create index if not exists idx_leads_org_score on leads(organization_id, lead_score desc);
     create index if not exists idx_leads_org_status on leads(organization_id, status);
     create index if not exists idx_jobs_poll on background_jobs(status, run_after);
+    create index if not exists idx_provider_configs_org on provider_configs(organization_id, category, is_enabled, priority_order);
+    create index if not exists idx_api_usage_org on api_usage_logs(organization_id, created_at desc);
+    create index if not exists idx_discovery_runs_org on discovery_runs(organization_id, created_at desc);
     create unique index if not exists idx_suppression_email on suppression_list(organization_id, lower(email)) where email is not null;
     create unique index if not exists idx_suppression_domain on suppression_list(organization_id, lower(domain)) where domain is not null;
   `);
+
+  // Additive column upgrades for existing databases (preserves all existing records)
+  ensureColumn(db, "leads", "verification_status", "text not null default 'unverified'");
+  ensureColumn(db, "leads", "confidence_level", "text not null default 'low'");
+  ensureColumn(db, "leads", "evidence_summary", "text not null default ''");
+  ensureColumn(db, "leads", "specific_problem", "text not null default ''");
+  ensureColumn(db, "leads", "recommended_service", "text not null default ''");
+  ensureColumn(db, "leads", "score_breakdown_json", "text not null default '{}'");
+  ensureColumn(db, "leads", "discovery_provider", "text not null default 'manual'");
+  ensureColumn(db, "leads", "ai_provider_used", "text not null default ''");
+  ensureColumn(db, "leads", "ai_model_used", "text not null default ''");
+  ensureColumn(db, "leads", "last_researched_at", "text");
+  ensureColumn(db, "leads", "rejection_reason", "text not null default ''");
+  db.exec("create index if not exists idx_leads_verification on leads(organization_id, verification_status, lead_score desc);");
+
+  ensureColumn(db, "lead_scores", "service_fit_score", "integer not null default 0");
+  ensureColumn(db, "lead_scores", "verified_problems_score", "integer not null default 0");
+  ensureColumn(db, "lead_scores", "growth_potential_score", "integer not null default 0");
+  ensureColumn(db, "lead_scores", "service_need_score", "integer not null default 0");
+  ensureColumn(db, "lead_scores", "info_completeness_score", "integer not null default 0");
+  ensureColumn(db, "lead_scores", "confidence_level", "text not null default 'low'");
+  ensureColumn(db, "lead_scores", "ai_provider", "text not null default ''");
+  ensureColumn(db, "lead_scores", "ai_model", "text not null default ''");
+  ensureColumn(db, "lead_scores", "is_verified_evidence", "integer not null default 0");
+
+  ensureColumn(db, "user_settings", "research_cache_days", "integer not null default 7");
+  ensureColumn(db, "user_settings", "enable_cheap_screening", "integer not null default 1");
+  ensureColumn(db, "user_settings", "monthly_ai_budget_usd", "real not null default 20.0");
 
   // Migrate any legacy retired Gemini defaults to the current default model
   db.prepare(
@@ -479,8 +638,19 @@ export class SqliteRepository implements DatabaseRepository {
       discovery_date: String(row.discovery_date),
       opportunity_summary: String(row.opportunity_summary || ""),
       lead_score: Number(row.lead_score || 0),
-      score_tier: (row.score_tier as Lead["score_tier"]) || "low_priority",
+      score_tier: (row.score_tier as Lead["score_tier"]) || "unqualified",
       status: (row.status as LeadStatus) || "new",
+      verification_status: (row.verification_status as VerificationStatus) || "unverified",
+      confidence_level: (row.confidence_level as ConfidenceLevel) || "low",
+      evidence_summary: String(row.evidence_summary || ""),
+      specific_problem: String(row.specific_problem || ""),
+      recommended_service: String(row.recommended_service || ""),
+      score_breakdown_json: parseJson<Partial<ScoreBreakdown>>(row.score_breakdown_json, {}),
+      discovery_provider: String(row.discovery_provider || "manual"),
+      ai_provider_used: String(row.ai_provider_used || ""),
+      ai_model_used: String(row.ai_model_used || ""),
+      last_researched_at: row.last_researched_at ? String(row.last_researched_at) : null,
+      rejection_reason: String(row.rejection_reason || ""),
       assigned_campaign_id: row.assigned_campaign_id ? String(row.assigned_campaign_id) : null,
       assigned_campaign_name: row.assigned_campaign_name ? String(row.assigned_campaign_name) : null,
       last_contact_date: row.last_contact_date ? String(row.last_contact_date) : null,
@@ -643,6 +813,8 @@ export class SqliteRepository implements DatabaseRepository {
       }
     }
 
+    this.ensureSeededProvidersSync(db, orgId);
+
     return {
       organizationId: orgId,
       organizationName: orgName,
@@ -651,6 +823,73 @@ export class SqliteRepository implements DatabaseRepository {
       profileName: profile.full_name,
       role: profile.role,
     };
+  }
+
+  private ensureSeededProvidersSync(db: DatabaseSyncType, organizationId: string): void {
+    const existing = db
+      .prepare("select count(*) as cnt from provider_configs where organization_id = ?")
+      .get(organizationId) as { cnt: number };
+    if (existing.cnt > 0) return;
+
+    const settingsRow = db
+      .prepare("select gemini_model, gemini_api_key_encrypted, tavily_api_key_encrypted, monthly_ai_budget_usd from user_settings where organization_id = ? limit 1")
+      .get(organizationId) as
+      | {
+          gemini_model?: string;
+          gemini_api_key_encrypted?: string | null;
+          tavily_api_key_encrypted?: string | null;
+          monthly_ai_budget_usd?: number;
+        }
+      | undefined;
+
+    const now = nowIso();
+    const insert = db.prepare(
+      `insert into provider_configs (
+        id, organization_id, category, provider_type, label, is_enabled, priority_role, priority_order,
+        model, screening_model, base_url, extra_config_json, api_key_encrypted,
+        monthly_request_limit, monthly_budget_usd, created_at, updated_at
+      ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', ?, ?, ?, ?, ?)`
+    );
+
+    const geminiCatalog = AI_PROVIDER_CATALOG.find((p) => p.id === "gemini")!;
+    insert.run(
+      crypto.randomUUID(),
+      organizationId,
+      "ai",
+      "gemini",
+      "Google Gemini (Primary)",
+      1,
+      "primary",
+      1,
+      normalizeGeminiModel(settingsRow?.gemini_model),
+      geminiCatalog.defaultScreeningModel,
+      geminiCatalog.defaultBaseUrl,
+      settingsRow?.gemini_api_key_encrypted ?? null,
+      2000,
+      Number(settingsRow?.monthly_ai_budget_usd ?? 20),
+      now,
+      now
+    );
+
+    const tavilyCatalog = SEARCH_PROVIDER_CATALOG.find((p) => p.id === "tavily")!;
+    insert.run(
+      crypto.randomUUID(),
+      organizationId,
+      "search",
+      "tavily",
+      "Tavily Search (Primary)",
+      1,
+      "primary",
+      1,
+      "advanced",
+      "basic",
+      tavilyCatalog.defaultBaseUrl,
+      settingsRow?.tavily_api_key_encrypted ?? null,
+      1000,
+      20,
+      now,
+      now
+    );
   }
 
   async getProfileByEmail(email: string) {
@@ -676,8 +915,13 @@ export class SqliteRepository implements DatabaseRepository {
       .prepare(
         `select
            count(*) as total,
-           sum(case when lead_score >= 65 then 1 else 0 end) as qualified,
-           sum(case when lead_score >= 80 then 1 else 0 end) as high_quality,
+           sum(case when lead_score >= ${QUALIFIED_MINIMUM_SCORE} and verification_status = 'verified' and status not in ('disqualified', 'do_not_contact') then 1 else 0 end) as qualified,
+           sum(case when lead_score >= ${SCORE_BANDS.EXCELLENT_MIN} and verification_status = 'verified' and status not in ('disqualified', 'do_not_contact') then 1 else 0 end) as excellent,
+           sum(case when lead_score >= ${SCORE_BANDS.HIGH_QUALITY_MIN} and lead_score < ${SCORE_BANDS.EXCELLENT_MIN} and verification_status = 'verified' and status not in ('disqualified', 'do_not_contact') then 1 else 0 end) as high_quality,
+           sum(case when lead_score >= ${SCORE_BANDS.POTENTIAL_MIN} and not (lead_score >= ${QUALIFIED_MINIMUM_SCORE} and verification_status = 'verified') and verification_status != 'rejected' and status not in ('disqualified', 'do_not_contact') then 1 else 0 end) as potential,
+           sum(case when lead_score < ${SCORE_BANDS.POTENTIAL_MIN} or verification_status = 'rejected' or status in ('disqualified', 'do_not_contact') then 1 else 0 end) as unqualified,
+           sum(case when verification_status = 'verified' then 1 else 0 end) as verified_websites,
+           sum(case when verification_status = 'unverified' then 1 else 0 end) as unverified_prospects,
            sum(case when (public_email is not null and trim(public_email) != '') or (public_phone is not null and trim(public_phone) != '') or (contact_page is not null and trim(contact_page) != '') then 1 else 0 end) as contactable,
            coalesce(avg(lead_score), 0) as avg_score,
            sum(case when status = 'converted' then 1 else 0 end) as converted
@@ -733,30 +977,72 @@ export class SqliteRepository implements DatabaseRepository {
 
     const countryRows = db
       .prepare(
-        `select country as name, count(*) as cnt from leads where organization_id = ? group by country order by cnt desc limit 10`
+        `select country as name,
+                count(*) as cnt,
+                sum(case when lead_score >= ${QUALIFIED_MINIMUM_SCORE} and verification_status = 'verified' then 1 else 0 end) as qualified_cnt,
+                coalesce(round(avg(lead_score), 1), 0) as avg_score
+         from leads where organization_id = ? group by country order by cnt desc limit 10`
       )
-      .all(organizationId) as Array<{ name: string; cnt: number }>;
+      .all(organizationId) as Array<{ name: string; cnt: number; qualified_cnt: number; avg_score: number }>;
 
     const industryRows = db
       .prepare(
-        `select industry as name, count(*) as cnt from leads where organization_id = ? group by industry order by cnt desc limit 10`
+        `select industry as name,
+                count(*) as cnt,
+                sum(case when lead_score >= ${QUALIFIED_MINIMUM_SCORE} and verification_status = 'verified' then 1 else 0 end) as qualified_cnt,
+                coalesce(round(avg(lead_score), 1), 0) as avg_score
+         from leads where organization_id = ? group by industry order by cnt desc limit 10`
       )
-      .all(organizationId) as Array<{ name: string; cnt: number }>;
+      .all(organizationId) as Array<{ name: string; cnt: number; qualified_cnt: number; avg_score: number }>;
 
-    const tierRows = db
+    const runAgg = db
       .prepare(
-        `select score_tier, count(*) as cnt from leads where organization_id = ? group by score_tier`
+        `select
+           count(*) as runs_cnt,
+           sum(case when status = 'completed' then 1 else 0 end) as completed_cnt,
+           coalesce(sum(discovered_raw_count), 0) as raw_sum,
+           coalesce(sum(qualified_count), 0) as qualified_sum
+         from discovery_runs where organization_id = ?`
       )
-      .all(organizationId) as Array<{ score_tier: Lead["score_tier"]; cnt: number }>;
-    const tierMap = new Map(tierRows.map((r) => [r.score_tier, Number(r.cnt)]));
+      .get(organizationId) as Record<string, number>;
 
+    const discoveryRunsCount = Number(runAgg.runs_cnt || 0);
+    const rawSum = Number(runAgg.raw_sum || 0);
+    const qualifiedSum = Number(runAgg.qualified_sum || 0);
+    const completedRunsCount = Number(runAgg.completed_cnt || 0);
+    const discoverySuccessRate =
+      rawSum > 0
+        ? Number(((qualifiedSum / rawSum) * 100).toFixed(1))
+        : discoveryRunsCount > 0
+          ? Number(((completedRunsCount / discoveryRunsCount) * 100).toFixed(1))
+          : 0;
+
+    const usageSummary = await this.getMonthlyUsageSummary(organizationId);
+    const providers = await this.listProviderConfigs(organizationId);
     const recentActivity = await this.listActivityLogs(organizationId, undefined, 10);
-    const topProspects = (await this.listLeads(organizationId, { sortBy: "lead_score", sortDir: "desc", limit: 6 })).leads;
+    const topProspects = (
+      await this.listLeads(organizationId, {
+        qualityView: "qualified_80",
+        sortBy: "lead_score",
+        sortDir: "desc",
+        limit: 6,
+      })
+    ).leads;
+
+    const excellentCount = Number(leadStats.excellent || 0);
+    const highQualityCount = Number(leadStats.high_quality || 0);
+    const potentialCount = Number(leadStats.potential || 0);
+    const unqualifiedCount = Number(leadStats.unqualified || 0);
 
     return {
       total_discovered_leads: totalLeads,
       qualified_leads: Number(leadStats.qualified || 0),
-      high_quality_leads: Number(leadStats.high_quality || 0),
+      excellent_leads: excellentCount,
+      high_quality_leads: highQualityCount,
+      potential_leads: potentialCount,
+      unqualified_leads: unqualifiedCount,
+      verified_websites: Number(leadStats.verified_websites || 0),
+      unverified_prospects: Number(leadStats.unverified_prospects || 0),
       contactable_leads: Number(leadStats.contactable || 0),
       campaigns_count: Number(campStats.total || 0),
       active_campaigns_count: Number(campStats.active || 0),
@@ -766,14 +1052,38 @@ export class SqliteRepository implements DatabaseRepository {
       meetings_booked: meetingsBooked,
       conversion_rate: conversionRate,
       average_lead_score: Math.round(Number(leadStats.avg_score || 0)),
+      discovery_runs_count: discoveryRunsCount,
+      discovery_success_rate: discoverySuccessRate,
+      monthly_api_requests: usageSummary.totalRequests,
+      monthly_estimated_cost_usd: usageSummary.totalCostUsd,
+      provider_health: providers.map((p) => ({
+        id: p.id,
+        label: p.label,
+        category: p.category,
+        provider_type: p.provider_type,
+        priority_role: p.priority_role,
+        is_enabled: p.is_enabled,
+        last_test_ok: p.last_test_ok,
+        last_tested_at: p.last_tested_at,
+      })),
       acquisition_series: acqRows.map((r) => ({ date: r.day, count: Number(r.cnt) })),
-      country_distribution: countryRows.map((r) => ({ name: r.name, count: Number(r.cnt) })),
-      industry_distribution: industryRows.map((r) => ({ name: r.name, count: Number(r.cnt) })),
+      country_distribution: countryRows.map((r) => ({
+        name: r.name,
+        count: Number(r.cnt),
+        qualified_count: Number(r.qualified_cnt || 0),
+        avg_score: Number(r.avg_score || 0),
+      })),
+      industry_distribution: industryRows.map((r) => ({
+        name: r.name,
+        count: Number(r.cnt),
+        qualified_count: Number(r.qualified_cnt || 0),
+        avg_score: Number(r.avg_score || 0),
+      })),
       quality_distribution: [
-        { tier: "High priority", count: tierMap.get("high_priority") || 0 },
-        { tier: "Qualified", count: tierMap.get("qualified") || 0 },
-        { tier: "Potential", count: tierMap.get("potential") || 0 },
-        { tier: "Low priority", count: tierMap.get("low_priority") || 0 },
+        { tier: "Excellent", count: excellentCount },
+        { tier: "High quality", count: highQualityCount },
+        { tier: "Potential", count: potentialCount },
+        { tier: "Unqualified", count: unqualifiedCount },
       ],
       recent_activity: recentActivity,
       top_prospects: topProspects,
@@ -798,7 +1108,7 @@ export class SqliteRepository implements DatabaseRepository {
       .prepare(
         `select country,
                 count(*) as leads,
-                sum(case when lead_score >= 65 then 1 else 0 end) as qualified,
+                sum(case when lead_score >= ${QUALIFIED_MINIMUM_SCORE} and verification_status = 'verified' then 1 else 0 end) as qualified,
                 sum(case when status in ('contacted','replied','interested','converted') then 1 else 0 end) as contacted
          from leads where organization_id = ? group by country order by leads desc`
       )
@@ -816,7 +1126,7 @@ export class SqliteRepository implements DatabaseRepository {
     return {
       funnel: [
         { stage: "Discovered", count: overview.total_discovered_leads },
-        { stage: "Qualified (65+)", count: overview.qualified_leads },
+        { stage: "Qualified (80+ Verified)", count: overview.qualified_leads },
         { stage: "Approved Outreach", count: Number(approvedDrafts.cnt || 0) },
         { stage: "Emails Sent", count: overview.emails_sent },
         { stage: "Replies", count: overview.replies_received },
@@ -877,6 +1187,27 @@ export class SqliteRepository implements DatabaseRepository {
     if (filters.status && filters.status !== "all") {
       where.push("l.status = ?");
       params.push(filters.status);
+    }
+    if (filters.verificationStatus && filters.verificationStatus !== "all") {
+      where.push("l.verification_status = ?");
+      params.push(filters.verificationStatus);
+    }
+    if (filters.provider && filters.provider !== "all") {
+      where.push("(lower(l.discovery_provider) = lower(?) or lower(l.ai_provider_used) = lower(?))");
+      params.push(filters.provider, filters.provider);
+    }
+    if (filters.qualityView === "qualified_80") {
+      where.push(
+        `(l.lead_score >= ${QUALIFIED_MINIMUM_SCORE} and l.verification_status = 'verified' and l.status not in ('disqualified', 'do_not_contact'))`
+      );
+    } else if (filters.qualityView === "potential") {
+      where.push(
+        `(l.lead_score >= ${SCORE_BANDS.POTENTIAL_MIN} and not (l.lead_score >= ${QUALIFIED_MINIMUM_SCORE} and l.verification_status = 'verified') and l.verification_status != 'rejected' and l.status not in ('disqualified', 'do_not_contact'))`
+      );
+    } else if (filters.qualityView === "unqualified") {
+      where.push(
+        `(l.lead_score < ${SCORE_BANDS.POTENTIAL_MIN} or l.verification_status = 'rejected' or l.status in ('disqualified', 'do_not_contact'))`
+      );
     }
     if (typeof filters.minScore === "number") {
       where.push("l.lead_score >= ?");
@@ -963,8 +1294,10 @@ export class SqliteRepository implements DatabaseRepository {
         id, organization_id, company_name, website, domain, country, city, industry,
         business_type, company_size, description, public_email, public_phone, contact_page,
         source_url, discovery_date, opportunity_summary, lead_score, score_tier, status,
+        verification_status, confidence_level, evidence_summary, specific_problem, recommended_service,
+        score_breakdown_json, discovery_provider, ai_provider_used, ai_model_used, last_researched_at, rejection_reason,
         notes, website_signals_json, created_at, updated_at
-      ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       id,
       input.organization_id,
@@ -986,6 +1319,17 @@ export class SqliteRepository implements DatabaseRepository {
       score,
       scoreToTier(score),
       input.status || "new",
+      input.verification_status || "unverified",
+      input.confidence_level || "low",
+      input.evidence_summary || "",
+      input.specific_problem || "",
+      input.recommended_service || "",
+      JSON.stringify(input.score_breakdown_json || {}),
+      input.discovery_provider || "manual",
+      input.ai_provider_used || "",
+      input.ai_model_used || "",
+      input.last_researched_at ?? null,
+      input.rejection_reason || "",
       input.notes || "",
       JSON.stringify(input.website_signals_json || { fetched: false, fetch_status: "not_checked" }),
       now,
@@ -1014,6 +1358,17 @@ export class SqliteRepository implements DatabaseRepository {
       opportunity_summary: input.opportunity_summary || existing.opportunity_summary,
       lead_score: typeof input.lead_score === "number" ? input.lead_score : existing.lead_score,
       score_tier: typeof input.lead_score === "number" ? scoreToTier(input.lead_score) : existing.score_tier,
+      verification_status: input.verification_status ?? existing.verification_status,
+      confidence_level: input.confidence_level ?? existing.confidence_level,
+      evidence_summary: input.evidence_summary || existing.evidence_summary,
+      specific_problem: input.specific_problem || existing.specific_problem,
+      recommended_service: input.recommended_service || existing.recommended_service,
+      score_breakdown_json: input.score_breakdown_json ?? existing.score_breakdown_json,
+      discovery_provider: input.discovery_provider || existing.discovery_provider,
+      ai_provider_used: input.ai_provider_used || existing.ai_provider_used,
+      ai_model_used: input.ai_model_used || existing.ai_model_used,
+      last_researched_at: input.last_researched_at ?? existing.last_researched_at,
+      rejection_reason: input.rejection_reason ?? existing.rejection_reason,
       website_signals_json: input.website_signals_json ?? existing.website_signals_json,
     });
     return { lead: updated || existing, created: false };
@@ -1039,6 +1394,17 @@ export class SqliteRepository implements DatabaseRepository {
         | "lead_score"
         | "score_tier"
         | "status"
+        | "verification_status"
+        | "confidence_level"
+        | "evidence_summary"
+        | "specific_problem"
+        | "recommended_service"
+        | "score_breakdown_json"
+        | "discovery_provider"
+        | "ai_provider_used"
+        | "ai_model_used"
+        | "last_researched_at"
+        | "rejection_reason"
         | "assigned_campaign_id"
         | "last_contact_date"
         | "next_follow_up_date"
@@ -1075,6 +1441,19 @@ export class SqliteRepository implements DatabaseRepository {
       assign("score_tier", patch.score_tier);
     }
     if (patch.status !== undefined) assign("status", patch.status);
+    if (patch.verification_status !== undefined) assign("verification_status", patch.verification_status);
+    if (patch.confidence_level !== undefined) assign("confidence_level", patch.confidence_level);
+    if (patch.evidence_summary !== undefined) assign("evidence_summary", patch.evidence_summary);
+    if (patch.specific_problem !== undefined) assign("specific_problem", patch.specific_problem);
+    if (patch.recommended_service !== undefined) assign("recommended_service", patch.recommended_service);
+    if (patch.score_breakdown_json !== undefined) {
+      assign("score_breakdown_json", JSON.stringify(patch.score_breakdown_json));
+    }
+    if (patch.discovery_provider !== undefined) assign("discovery_provider", patch.discovery_provider);
+    if (patch.ai_provider_used !== undefined) assign("ai_provider_used", patch.ai_provider_used);
+    if (patch.ai_model_used !== undefined) assign("ai_model_used", patch.ai_model_used);
+    if (patch.last_researched_at !== undefined) assign("last_researched_at", patch.last_researched_at);
+    if (patch.rejection_reason !== undefined) assign("rejection_reason", patch.rejection_reason);
     if (patch.assigned_campaign_id !== undefined) assign("assigned_campaign_id", patch.assigned_campaign_id);
     if (patch.last_contact_date !== undefined) assign("last_contact_date", patch.last_contact_date);
     if (patch.next_follow_up_date !== undefined) assign("next_follow_up_date", patch.next_follow_up_date);
@@ -1271,6 +1650,15 @@ export class SqliteRepository implements DatabaseRepository {
       software_requirement_score: Number(r.software_requirement_score),
       growth_signals_score: Number(r.growth_signals_score),
       contact_availability_score: Number(r.contact_availability_score),
+      service_fit_score: Number(r.service_fit_score ?? r.industry_relevance_score ?? 0),
+      verified_problems_score: Number(r.verified_problems_score ?? r.technology_opportunity_score ?? 0),
+      growth_potential_score: Number(r.growth_potential_score ?? r.growth_signals_score ?? 0),
+      service_need_score: Number(r.service_need_score ?? r.software_requirement_score ?? 0),
+      info_completeness_score: Number(r.info_completeness_score ?? r.contact_availability_score ?? 0),
+      confidence_level: (r.confidence_level as ConfidenceLevel) || "low",
+      ai_provider: String(r.ai_provider || ""),
+      ai_model: String(r.ai_model || ""),
+      is_verified_evidence: boolFromInt(r.is_verified_evidence),
       explanation: String(r.explanation || ""),
       score_source: r.score_source as LeadScoreRecord["score_source"],
       is_manual_override: boolFromInt(r.is_manual_override),
@@ -1291,9 +1679,12 @@ export class SqliteRepository implements DatabaseRepository {
       `insert into lead_scores (
         id, organization_id, lead_id, total_score, classification,
         industry_relevance_score, technology_opportunity_score, software_requirement_score,
-        growth_signals_score, contact_availability_score, explanation, score_source,
+        growth_signals_score, contact_availability_score,
+        service_fit_score, verified_problems_score, growth_potential_score, service_need_score, info_completeness_score,
+        confidence_level, ai_provider, ai_model, is_verified_evidence,
+        explanation, score_source,
         is_manual_override, override_reason, adjusted_by, created_at, updated_at
-      ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       id,
       input.organization_id,
@@ -1305,6 +1696,15 @@ export class SqliteRepository implements DatabaseRepository {
       input.software_requirement_score,
       input.growth_signals_score,
       input.contact_availability_score,
+      input.service_fit_score,
+      input.verified_problems_score,
+      input.growth_potential_score,
+      input.service_need_score,
+      input.info_completeness_score,
+      input.confidence_level,
+      input.ai_provider,
+      input.ai_model,
+      input.is_verified_evidence ? 1 : 0,
       input.explanation,
       input.score_source,
       input.is_manual_override ? 1 : 0,
@@ -1567,7 +1967,9 @@ export class SqliteRepository implements DatabaseRepository {
     const db = await openSqliteDb();
     const rows = db
       .prepare(
-        `select cl.*, l.company_name, l.website, l.domain, l.country, l.industry, l.public_email, l.lead_score, l.status as lead_status
+        `select cl.*, l.company_name, l.website, l.domain, l.country, l.industry, l.public_email, l.lead_score, l.status as lead_status,
+                l.verification_status, l.confidence_level, l.evidence_summary, l.specific_problem, l.recommended_service,
+                l.score_breakdown_json, l.discovery_provider, l.ai_provider_used, l.ai_model_used, l.last_researched_at, l.rejection_reason
          from campaign_leads cl
          join leads l on l.id = cl.lead_id
          where cl.organization_id = ? and cl.campaign_id = ?
@@ -1611,6 +2013,17 @@ export class SqliteRepository implements DatabaseRepository {
         lead_score: Number(r.lead_score || 0),
         score_tier: scoreToTier(Number(r.lead_score || 0)),
         status: r.lead_status as LeadStatus,
+        verification_status: (r.verification_status as VerificationStatus) || "unverified",
+        confidence_level: (r.confidence_level as ConfidenceLevel) || "low",
+        evidence_summary: String(r.evidence_summary || ""),
+        specific_problem: String(r.specific_problem || ""),
+        recommended_service: String(r.recommended_service || ""),
+        score_breakdown_json: parseJson<Partial<ScoreBreakdown>>(r.score_breakdown_json, {}),
+        discovery_provider: String(r.discovery_provider || "manual"),
+        ai_provider_used: String(r.ai_provider_used || ""),
+        ai_model_used: String(r.ai_model_used || ""),
+        last_researched_at: r.last_researched_at ? String(r.last_researched_at) : null,
+        rejection_reason: String(r.rejection_reason || ""),
         assigned_campaign_id: String(r.campaign_id),
         last_contact_date: r.last_sent_at ? String(r.last_sent_at) : null,
         next_follow_up_date: r.next_send_at ? String(r.next_send_at) : null,
@@ -2301,6 +2714,8 @@ export class SqliteRepository implements DatabaseRepository {
   }
 
   async getResolvedSecrets(organizationId: string): Promise<ResolvedSecrets> {
+    const db = await openSqliteDb();
+    this.ensureSeededProvidersSync(db, organizationId);
     const row = await this.getRawSettingsRow(organizationId);
     const envGemini = process.env.GEMINI_API_KEY?.trim() || null;
     const rawDbGemini = row.gemini_api_key_encrypted as string | null;
@@ -2308,6 +2723,26 @@ export class SqliteRepository implements DatabaseRepository {
     const envTavily = process.env.TAVILY_API_KEY?.trim() || null;
     const rawDbTavily = row.tavily_api_key_encrypted as string | null;
     const dbTavily = decryptSecret(rawDbTavily);
+
+    // Also inspect provider_configs in case the primary Gemini/Tavily key was updated there
+    const providerGemini = db
+      .prepare(
+        `select api_key_encrypted from provider_configs
+         where organization_id = ? and category = 'ai' and provider_type = 'gemini' and api_key_encrypted is not null
+         order by case priority_role when 'primary' then 0 when 'fallback' then 1 else 2 end, priority_order asc limit 1`
+      )
+      .get(organizationId) as { api_key_encrypted?: string | null } | undefined;
+    const providerTavily = db
+      .prepare(
+        `select api_key_encrypted from provider_configs
+         where organization_id = ? and category = 'search' and provider_type = 'tavily' and api_key_encrypted is not null
+         order by case priority_role when 'primary' then 0 when 'fallback' then 1 else 2 end, priority_order asc limit 1`
+      )
+      .get(organizationId) as { api_key_encrypted?: string | null } | undefined;
+
+    const pGem = decryptSecret(providerGemini?.api_key_encrypted);
+    const pTav = decryptSecret(providerTavily?.api_key_encrypted);
+
     const envEmail =
       process.env.RESEND_API_KEY?.trim() ||
       process.env.GMAIL_REFRESH_TOKEN?.trim() ||
@@ -2316,13 +2751,16 @@ export class SqliteRepository implements DatabaseRepository {
     const rawDbEmail = row.email_api_key_encrypted as string | null;
     const dbEmail = decryptSecret(rawDbEmail);
 
+    const resolvedGemini = pGem || dbGemini || envGemini;
+    const resolvedTavily = pTav || dbTavily || envTavily;
+
     return {
-      geminiApiKey: dbGemini || envGemini,
-      geminiSource: dbGemini ? "settings" : envGemini ? "env" : "none",
-      geminiDecryptFailed: Boolean(rawDbGemini && !dbGemini),
-      tavilyApiKey: dbTavily || envTavily,
-      tavilySource: dbTavily ? "settings" : envTavily ? "env" : "none",
-      tavilyDecryptFailed: Boolean(rawDbTavily && !dbTavily),
+      geminiApiKey: resolvedGemini,
+      geminiSource: pGem || dbGemini ? "settings" : envGemini ? "env" : "none",
+      geminiDecryptFailed: Boolean((rawDbGemini && !dbGemini) || (providerGemini?.api_key_encrypted && !pGem)),
+      tavilyApiKey: resolvedTavily,
+      tavilySource: pTav || dbTavily ? "settings" : envTavily ? "env" : "none",
+      tavilyDecryptFailed: Boolean((rawDbTavily && !dbTavily) || (providerTavily?.api_key_encrypted && !pTav)),
       emailApiKey: dbEmail || envEmail,
       emailSource: dbEmail ? "settings" : envEmail ? "env" : "none",
       emailDecryptFailed: Boolean(rawDbEmail && !dbEmail),
@@ -2355,6 +2793,9 @@ export class SqliteRepository implements DatabaseRepository {
       require_human_approval: row.require_human_approval === undefined ? true : boolFromInt(row.require_human_approval),
       compliance_lawful_basis: String(row.compliance_lawful_basis || ""),
       physical_address: String(row.physical_address || ""),
+      research_cache_days: Number(row.research_cache_days ?? 7),
+      enable_cheap_screening: row.enable_cheap_screening === undefined ? true : boolFromInt(row.enable_cheap_screening),
+      monthly_ai_budget_usd: Number(row.monthly_ai_budget_usd ?? 20),
       updated_at: String(row.updated_at || nowIso()),
       secrets: {
         gemini: {
@@ -2400,12 +2841,16 @@ export class SqliteRepository implements DatabaseRepository {
       require_human_approval?: boolean;
       compliance_lawful_basis?: string;
       physical_address?: string;
+      research_cache_days?: number;
+      enable_cheap_screening?: boolean;
+      monthly_ai_budget_usd?: number;
       gemini_api_key_encrypted?: string | null;
       tavily_api_key_encrypted?: string | null;
       email_api_key_encrypted?: string | null;
     }
   ): Promise<UserSettingsPublic> {
     const db = await openSqliteDb();
+    this.ensureSeededProvidersSync(db, organizationId);
     const sets: string[] = [];
     const values: Array<string | number | null> = [];
     const push = (col: string, val: string | number | null) => {
@@ -2432,6 +2877,11 @@ export class SqliteRepository implements DatabaseRepository {
     }
     if (patch.compliance_lawful_basis !== undefined) push("compliance_lawful_basis", patch.compliance_lawful_basis);
     if (patch.physical_address !== undefined) push("physical_address", patch.physical_address);
+    if (patch.research_cache_days !== undefined) push("research_cache_days", patch.research_cache_days);
+    if (patch.enable_cheap_screening !== undefined) {
+      push("enable_cheap_screening", patch.enable_cheap_screening ? 1 : 0);
+    }
+    if (patch.monthly_ai_budget_usd !== undefined) push("monthly_ai_budget_usd", patch.monthly_ai_budget_usd);
     if (patch.gemini_api_key_encrypted !== undefined) {
       push("gemini_api_key_encrypted", patch.gemini_api_key_encrypted);
     }
@@ -2442,11 +2892,553 @@ export class SqliteRepository implements DatabaseRepository {
       push("email_api_key_encrypted", patch.email_api_key_encrypted);
     }
 
+    const now = nowIso();
     if (sets.length > 0) {
-      push("updated_at", nowIso());
+      push("updated_at", now);
       db.prepare(`update user_settings set ${sets.join(", ")} where organization_id = ?`).run(...values, organizationId);
     }
+
+    // Keep seeded primary Gemini & Tavily rows in sync with Settings saves
+    if (patch.gemini_model !== undefined || patch.gemini_api_key_encrypted !== undefined) {
+      const target = db
+        .prepare(
+          `select id from provider_configs where organization_id = ? and category = 'ai' and provider_type = 'gemini'
+           order by case priority_role when 'primary' then 0 else 1 end, priority_order asc limit 1`
+        )
+        .get(organizationId) as { id: string } | undefined;
+      if (target) {
+        if (patch.gemini_model !== undefined) {
+          db.prepare("update provider_configs set model = ?, updated_at = ? where id = ?").run(
+            patch.gemini_model,
+            now,
+            target.id
+          );
+        }
+        if (patch.gemini_api_key_encrypted !== undefined) {
+          db.prepare("update provider_configs set api_key_encrypted = ?, updated_at = ? where id = ?").run(
+            patch.gemini_api_key_encrypted,
+            now,
+            target.id
+          );
+        }
+      }
+    }
+    if (patch.tavily_api_key_encrypted !== undefined) {
+      const target = db
+        .prepare(
+          `select id from provider_configs where organization_id = ? and category = 'search' and provider_type = 'tavily'
+           order by case priority_role when 'primary' then 0 else 1 end, priority_order asc limit 1`
+        )
+        .get(organizationId) as { id: string } | undefined;
+      if (target) {
+        db.prepare("update provider_configs set api_key_encrypted = ?, updated_at = ? where id = ?").run(
+          patch.tavily_api_key_encrypted,
+          now,
+          target.id
+        );
+      }
+    }
+
     return this.getSettings(organizationId);
+  }
+
+  private resolveProviderKey(row: Record<string, unknown>): {
+    apiKey: string | null;
+    keySource: "settings" | "env" | "none";
+    decryptionError: boolean;
+  } {
+    const rawEnc = row.api_key_encrypted ? String(row.api_key_encrypted) : null;
+    const dbKey = decryptSecret(rawEnc);
+    const envKey = getEnvKeyForProvider(String(row.provider_type));
+    const decryptionError = Boolean(rawEnc && !dbKey);
+    const apiKey = dbKey || envKey;
+    const keySource: "settings" | "env" | "none" = dbKey ? "settings" : envKey ? "env" : "none";
+    return { apiKey, keySource, decryptionError };
+  }
+
+  private mapProviderConfigPublic(row: Record<string, unknown>): ProviderConfigPublic {
+    const { apiKey, keySource, decryptionError } = this.resolveProviderKey(row);
+    const providerType = String(row.provider_type) as AiProviderType | SearchProviderType;
+    return {
+      id: String(row.id),
+      organization_id: String(row.organization_id),
+      category: String(row.category) as ProviderCategory,
+      provider_type: providerType,
+      label: String(row.label),
+      is_enabled: boolFromInt(row.is_enabled),
+      priority_role: String(row.priority_role || "secondary") as ProviderPriorityRole,
+      priority_order: Number(row.priority_order ?? 10),
+      model:
+        providerType === "gemini"
+          ? normalizeGeminiModel(String(row.model || ""))
+          : String(row.model || ""),
+      screening_model: String(row.screening_model || ""),
+      base_url: String(row.base_url || ""),
+      extra_config_json: parseJson<Record<string, unknown>>(row.extra_config_json, {}),
+      has_key: Boolean(apiKey),
+      key_source: keySource,
+      masked_hint: maskSecret(apiKey),
+      decryption_error: decryptionError,
+      monthly_request_limit: Number(row.monthly_request_limit ?? 1000),
+      monthly_budget_usd: Number(row.monthly_budget_usd ?? 25),
+      last_tested_at: row.last_tested_at ? String(row.last_tested_at) : null,
+      last_test_ok:
+        row.last_test_ok === null || row.last_test_ok === undefined
+          ? null
+          : boolFromInt(row.last_test_ok),
+      last_test_detail: String(row.last_test_detail || ""),
+      created_at: String(row.created_at),
+      updated_at: String(row.updated_at),
+    };
+  }
+
+  private mapExecutableProvider(row: Record<string, unknown>): ExecutableProviderConfig {
+    const pub = this.mapProviderConfigPublic(row);
+    const { apiKey } = this.resolveProviderKey(row);
+    return { ...pub, apiKey };
+  }
+
+  async listProviderConfigs(organizationId: string, category?: ProviderCategory): Promise<ProviderConfigPublic[]> {
+    const db = await openSqliteDb();
+    this.ensureSeededProvidersSync(db, organizationId);
+    const query = category
+      ? `select * from provider_configs where organization_id = ? and category = ?
+         order by case priority_role when 'primary' then 0 when 'fallback' then 1 when 'secondary' then 2 else 3 end, priority_order asc, created_at asc`
+      : `select * from provider_configs where organization_id = ?
+         order by category asc, case priority_role when 'primary' then 0 when 'fallback' then 1 when 'secondary' then 2 else 3 end, priority_order asc, created_at asc`;
+    const rows = (category
+      ? db.prepare(query).all(organizationId, category)
+      : db.prepare(query).all(organizationId)) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapProviderConfigPublic(r));
+  }
+
+  async listExecutableProviders(
+    organizationId: string,
+    category: ProviderCategory,
+    preferredProvider?: string
+  ): Promise<ExecutableProviderConfig[]> {
+    const db = await openSqliteDb();
+    this.ensureSeededProvidersSync(db, organizationId);
+    const rows = db
+      .prepare(
+        `select * from provider_configs
+         where organization_id = ? and category = ? and is_enabled = 1 and priority_role != 'disabled'
+         order by case priority_role when 'primary' then 0 when 'fallback' then 1 when 'secondary' then 2 else 3 end, priority_order asc, created_at asc`
+      )
+      .all(organizationId, category) as Array<Record<string, unknown>>;
+
+    const mapped = rows
+      .map((r) => this.mapExecutableProvider(r))
+      .filter((p) => Boolean(p.apiKey) || (p.provider_type.startsWith("custom_") && Boolean(p.base_url)));
+
+    if (preferredProvider && preferredProvider !== "auto") {
+      mapped.sort((a, b) => {
+        const aPref = a.id === preferredProvider || a.provider_type === preferredProvider ? 0 : 1;
+        const bPref = b.id === preferredProvider || b.provider_type === preferredProvider ? 0 : 1;
+        return aPref - bPref;
+      });
+    }
+    return mapped;
+  }
+
+  async getExecutableProviderById(organizationId: string, id: string): Promise<ExecutableProviderConfig | null> {
+    const db = await openSqliteDb();
+    this.ensureSeededProvidersSync(db, organizationId);
+    const row = db
+      .prepare("select * from provider_configs where organization_id = ? and id = ? limit 1")
+      .get(organizationId, id) as Record<string, unknown> | undefined;
+    return row ? this.mapExecutableProvider(row) : null;
+  }
+
+  async createProviderConfig(input: CreateProviderInput): Promise<ProviderConfigPublic> {
+    const db = await openSqliteDb();
+    const now = nowIso();
+    const id = crypto.randomUUID();
+    const role = input.priority_role || "secondary";
+
+    // Demote any previous primary in same org+category when promoting new primary
+    if (role === "primary") {
+      db.prepare(
+        `update provider_configs set priority_role = 'fallback', updated_at = ?
+         where organization_id = ? and category = ? and priority_role = 'primary'`
+      ).run(now, input.organization_id, input.category);
+    }
+
+    db.prepare(
+      `insert into provider_configs (
+        id, organization_id, category, provider_type, label, is_enabled, priority_role, priority_order,
+        model, screening_model, base_url, extra_config_json, api_key_encrypted,
+        monthly_request_limit, monthly_budget_usd, created_at, updated_at
+      ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      id,
+      input.organization_id,
+      input.category,
+      input.provider_type,
+      input.label.trim(),
+      input.is_enabled === false ? 0 : 1,
+      role,
+      input.priority_order ?? (role === "primary" ? 1 : role === "fallback" ? 2 : 10),
+      input.provider_type === "gemini" ? normalizeGeminiModel(input.model) : input.model || "",
+      input.screening_model || "",
+      input.base_url || "",
+      JSON.stringify(input.extra_config_json || {}),
+      input.api_key_encrypted ?? null,
+      input.monthly_request_limit ?? 1000,
+      input.monthly_budget_usd ?? 25,
+      now,
+      now
+    );
+
+    const created = db.prepare("select * from provider_configs where id = ?").get(id) as Record<string, unknown>;
+    return this.mapProviderConfigPublic(created);
+  }
+
+  async updateProviderConfig(
+    organizationId: string,
+    id: string,
+    patch: UpdateProviderPatch
+  ): Promise<ProviderConfigPublic | null> {
+    const db = await openSqliteDb();
+    const existing = db
+      .prepare("select * from provider_configs where organization_id = ? and id = ? limit 1")
+      .get(organizationId, id) as Record<string, unknown> | undefined;
+    if (!existing) return null;
+
+    const now = nowIso();
+    if (patch.priority_role === "primary") {
+      db.prepare(
+        `update provider_configs set priority_role = 'fallback', updated_at = ?
+         where organization_id = ? and category = ? and id != ? and priority_role = 'primary'`
+      ).run(now, organizationId, String(existing.category), id);
+    }
+
+    const sets: string[] = [];
+    const values: Array<string | number | null> = [];
+    const push = (col: string, val: string | number | null) => {
+      sets.push(`${col} = ?`);
+      values.push(val);
+    };
+
+    if (patch.label !== undefined) push("label", patch.label.trim());
+    if (patch.is_enabled !== undefined) push("is_enabled", patch.is_enabled ? 1 : 0);
+    if (patch.priority_role !== undefined) push("priority_role", patch.priority_role);
+    if (patch.priority_order !== undefined) push("priority_order", patch.priority_order);
+    if (patch.model !== undefined) {
+      push(
+        "model",
+        String(existing.provider_type) === "gemini" ? normalizeGeminiModel(patch.model) : patch.model
+      );
+    }
+    if (patch.screening_model !== undefined) push("screening_model", patch.screening_model);
+    if (patch.base_url !== undefined) push("base_url", patch.base_url);
+    if (patch.extra_config_json !== undefined) push("extra_config_json", JSON.stringify(patch.extra_config_json));
+    if (patch.api_key_encrypted !== undefined) push("api_key_encrypted", patch.api_key_encrypted);
+    if (patch.monthly_request_limit !== undefined) push("monthly_request_limit", patch.monthly_request_limit);
+    if (patch.monthly_budget_usd !== undefined) push("monthly_budget_usd", patch.monthly_budget_usd);
+    if (patch.last_tested_at !== undefined) push("last_tested_at", patch.last_tested_at);
+    if (patch.last_test_ok !== undefined) {
+      push("last_test_ok", patch.last_test_ok === null ? null : patch.last_test_ok ? 1 : 0);
+    }
+    if (patch.last_test_detail !== undefined) push("last_test_detail", patch.last_test_detail);
+
+    if (sets.length > 0) {
+      push("updated_at", now);
+      db.prepare(`update provider_configs set ${sets.join(", ")} where organization_id = ? and id = ?`).run(
+        ...values,
+        organizationId,
+        id
+      );
+    }
+
+    // Keep user_settings synced if primary Gemini model or key was edited here
+    if (String(existing.provider_type) === "gemini" && (patch.priority_role === "primary" || String(existing.priority_role) === "primary")) {
+      if (patch.model !== undefined) {
+        db.prepare("update user_settings set gemini_model = ?, updated_at = ? where organization_id = ?").run(
+          normalizeGeminiModel(patch.model),
+          now,
+          organizationId
+        );
+      }
+      if (patch.api_key_encrypted !== undefined) {
+        db.prepare("update user_settings set gemini_api_key_encrypted = ?, updated_at = ? where organization_id = ?").run(
+          patch.api_key_encrypted,
+          now,
+          organizationId
+        );
+      }
+    }
+    if (String(existing.provider_type) === "tavily" && (patch.priority_role === "primary" || String(existing.priority_role) === "primary")) {
+      if (patch.api_key_encrypted !== undefined) {
+        db.prepare("update user_settings set tavily_api_key_encrypted = ?, updated_at = ? where organization_id = ?").run(
+          patch.api_key_encrypted,
+          now,
+          organizationId
+        );
+      }
+    }
+
+    const updated = db.prepare("select * from provider_configs where id = ?").get(id) as Record<string, unknown>;
+    return this.mapProviderConfigPublic(updated);
+  }
+
+  async deleteProviderConfig(organizationId: string, id: string): Promise<boolean> {
+    const db = await openSqliteDb();
+    const res = db
+      .prepare("delete from provider_configs where organization_id = ? and id = ?")
+      .run(organizationId, id);
+    return res.changes > 0;
+  }
+
+  async logApiUsage(input: {
+    organization_id: string;
+    category: ProviderCategory;
+    provider_id?: string | null;
+    provider_type: string;
+    model?: string;
+    operation: ApiUsageLog["operation"];
+    status: ApiUsageLog["status"];
+    prompt_tokens?: number;
+    completion_tokens?: number;
+    requests_count?: number;
+    estimated_cost_usd?: number;
+    latency_ms?: number;
+    error_message?: string | null;
+  }): Promise<void> {
+    const db = await openSqliteDb();
+    const now = nowIso();
+    db.prepare(
+      `insert into api_usage_logs (
+        id, organization_id, category, provider_id, provider_type, model, operation, status,
+        prompt_tokens, completion_tokens, requests_count, estimated_cost_usd, latency_ms,
+        error_message, created_at, updated_at
+      ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      crypto.randomUUID(),
+      input.organization_id,
+      input.category,
+      input.provider_id ?? null,
+      input.provider_type,
+      input.model || "",
+      input.operation,
+      input.status,
+      input.prompt_tokens ?? 0,
+      input.completion_tokens ?? 0,
+      input.requests_count ?? 1,
+      input.estimated_cost_usd ?? 0,
+      input.latency_ms ?? 0,
+      input.error_message ?? null,
+      now,
+      now
+    );
+  }
+
+  async getMonthlyUsageSummary(organizationId: string): Promise<{
+    totalRequests: number;
+    totalCostUsd: number;
+    byProvider: ProviderUsageSummary[];
+    recentLogs: ApiUsageLog[];
+  }> {
+    const db = await openSqliteDb();
+    const since = monthStartIso();
+
+    const grouped = db
+      .prepare(
+        `select
+           provider_id,
+           provider_type,
+           category,
+           coalesce(sum(requests_count), 0) as requests_this_month,
+           sum(case when status = 'success' then requests_count else 0 end) as successful_requests,
+           sum(case when status in ('failed', 'rate_limited') then requests_count else 0 end) as failed_requests,
+           sum(case when status = 'cached_hit' then requests_count else 0 end) as cached_hits,
+           coalesce(sum(prompt_tokens), 0) as prompt_tokens,
+           coalesce(sum(completion_tokens), 0) as completion_tokens,
+           coalesce(sum(estimated_cost_usd), 0) as estimated_cost_usd
+         from api_usage_logs
+         where organization_id = ? and created_at >= ?
+         group by provider_id, provider_type, category
+         order by requests_this_month desc`
+      )
+      .all(organizationId, since) as Array<Record<string, unknown>>;
+
+    const byProvider: ProviderUsageSummary[] = grouped.map((r) => ({
+      provider_id: r.provider_id ? String(r.provider_id) : null,
+      provider_type: String(r.provider_type),
+      category: String(r.category) as ProviderCategory,
+      requests_this_month: Number(r.requests_this_month || 0),
+      successful_requests: Number(r.successful_requests || 0),
+      failed_requests: Number(r.failed_requests || 0),
+      cached_hits: Number(r.cached_hits || 0),
+      prompt_tokens: Number(r.prompt_tokens || 0),
+      completion_tokens: Number(r.completion_tokens || 0),
+      estimated_cost_usd: Number(Number(r.estimated_cost_usd || 0).toFixed(4)),
+    }));
+
+    const totalRequests = byProvider.reduce((acc, p) => acc + p.requests_this_month, 0);
+    const totalCostUsd = Number(byProvider.reduce((acc, p) => acc + p.estimated_cost_usd, 0).toFixed(4));
+
+    const recentRows = db
+      .prepare("select * from api_usage_logs where organization_id = ? order by created_at desc limit 25")
+      .all(organizationId) as Array<Record<string, unknown>>;
+
+    const recentLogs: ApiUsageLog[] = recentRows.map((r) => ({
+      id: String(r.id),
+      organization_id: String(r.organization_id),
+      category: String(r.category) as ProviderCategory,
+      provider_id: r.provider_id ? String(r.provider_id) : null,
+      provider_type: String(r.provider_type),
+      model: String(r.model || ""),
+      operation: String(r.operation) as ApiUsageLog["operation"],
+      status: String(r.status) as ApiUsageLog["status"],
+      prompt_tokens: Number(r.prompt_tokens || 0),
+      completion_tokens: Number(r.completion_tokens || 0),
+      requests_count: Number(r.requests_count || 1),
+      estimated_cost_usd: Number(r.estimated_cost_usd || 0),
+      latency_ms: Number(r.latency_ms || 0),
+      error_message: r.error_message ? String(r.error_message) : null,
+      created_at: String(r.created_at),
+      updated_at: String(r.updated_at),
+    }));
+
+    return { totalRequests, totalCostUsd, byProvider, recentLogs };
+  }
+
+  async getProviderMonthlyUsage(
+    organizationId: string,
+    providerId: string
+  ): Promise<{ requests: number; costUsd: number }> {
+    const db = await openSqliteDb();
+    const since = monthStartIso();
+    const row = db
+      .prepare(
+        `select coalesce(sum(requests_count), 0) as requests, coalesce(sum(estimated_cost_usd), 0) as cost_usd
+         from api_usage_logs
+         where organization_id = ? and provider_id = ? and created_at >= ? and status != 'cached_hit'`
+      )
+      .get(organizationId, providerId, since) as { requests: number; cost_usd: number } | undefined;
+    return {
+      requests: Number(row?.requests || 0),
+      costUsd: Number(row?.cost_usd || 0),
+    };
+  }
+
+  private mapDiscoveryRun(row: Record<string, unknown>): DiscoveryRun {
+    return {
+      id: String(row.id),
+      organization_id: String(row.organization_id),
+      country: String(row.country),
+      industry: String(row.industry),
+      keywords: String(row.keywords),
+      target_count: Number(row.target_count || 10),
+      stage: String(row.stage || "queued"),
+      stages_json: parseJson<DiscoveryRun["stages_json"]>(row.stages_json, []),
+      discovered_raw_count: Number(row.discovered_raw_count || 0),
+      verified_websites_count: Number(row.verified_websites_count || 0),
+      qualified_count: Number(row.qualified_count || 0),
+      unqualified_count: Number(row.unqualified_count || 0),
+      duplicates_skipped: Number(row.duplicates_skipped || 0),
+      providers_used_json: parseJson<Record<string, unknown>>(row.providers_used_json, {}),
+      status: String(row.status || "running") as DiscoveryRun["status"],
+      error_message: row.error_message ? String(row.error_message) : null,
+      created_at: String(row.created_at),
+      updated_at: String(row.updated_at),
+    };
+  }
+
+  async createDiscoveryRun(input: {
+    organization_id: string;
+    country: string;
+    industry: string;
+    keywords: string;
+    target_count: number;
+  }): Promise<DiscoveryRun> {
+    const db = await openSqliteDb();
+    const now = nowIso();
+    const id = crypto.randomUUID();
+    const initialStages: DiscoveryRun["stages_json"] = [
+      { stage: "search", label: "Searching business directories & web", status: "pending" },
+      { stage: "verify", label: "Verifying official websites", status: "pending" },
+      { stage: "screen", label: "Cost-control screening", status: "pending" },
+      { stage: "research", label: "Deep AI research & opportunity evidence", status: "pending" },
+      { stage: "score", label: "Strict 80+ lead scoring & deduplication", status: "pending" },
+      { stage: "save", label: "Saving qualified & unverified cohorts", status: "pending" },
+    ];
+    db.prepare(
+      `insert into discovery_runs (
+        id, organization_id, country, industry, keywords, target_count, stage, stages_json, status, created_at, updated_at
+      ) values (?, ?, ?, ?, ?, ?, 'search', ?, 'running', ?, ?)`
+    ).run(
+      id,
+      input.organization_id,
+      input.country,
+      input.industry,
+      input.keywords,
+      input.target_count,
+      JSON.stringify(initialStages),
+      now,
+      now
+    );
+    const created = db.prepare("select * from discovery_runs where id = ?").get(id) as Record<string, unknown>;
+    return this.mapDiscoveryRun(created);
+  }
+
+  async updateDiscoveryRun(
+    organizationId: string,
+    id: string,
+    patch: Partial<
+      Pick<
+        DiscoveryRun,
+        | "stage"
+        | "stages_json"
+        | "discovered_raw_count"
+        | "verified_websites_count"
+        | "qualified_count"
+        | "unqualified_count"
+        | "duplicates_skipped"
+        | "providers_used_json"
+        | "status"
+        | "error_message"
+      >
+    >
+  ): Promise<DiscoveryRun | null> {
+    const db = await openSqliteDb();
+    const sets: string[] = [];
+    const values: Array<string | number | null> = [];
+    const push = (col: string, val: string | number | null) => {
+      sets.push(`${col} = ?`);
+      values.push(val);
+    };
+    if (patch.stage !== undefined) push("stage", patch.stage);
+    if (patch.stages_json !== undefined) push("stages_json", JSON.stringify(patch.stages_json));
+    if (patch.discovered_raw_count !== undefined) push("discovered_raw_count", patch.discovered_raw_count);
+    if (patch.verified_websites_count !== undefined) push("verified_websites_count", patch.verified_websites_count);
+    if (patch.qualified_count !== undefined) push("qualified_count", patch.qualified_count);
+    if (patch.unqualified_count !== undefined) push("unqualified_count", patch.unqualified_count);
+    if (patch.duplicates_skipped !== undefined) push("duplicates_skipped", patch.duplicates_skipped);
+    if (patch.providers_used_json !== undefined) push("providers_used_json", JSON.stringify(patch.providers_used_json));
+    if (patch.status !== undefined) push("status", patch.status);
+    if (patch.error_message !== undefined) push("error_message", patch.error_message);
+    if (sets.length > 0) {
+      push("updated_at", nowIso());
+      db.prepare(`update discovery_runs set ${sets.join(", ")} where organization_id = ? and id = ?`).run(
+        ...values,
+        organizationId,
+        id
+      );
+    }
+    const row = db
+      .prepare("select * from discovery_runs where organization_id = ? and id = ? limit 1")
+      .get(organizationId, id) as Record<string, unknown> | undefined;
+    return row ? this.mapDiscoveryRun(row) : null;
+  }
+
+  async listDiscoveryRuns(organizationId: string, limit = 15): Promise<DiscoveryRun[]> {
+    const db = await openSqliteDb();
+    const rows = db
+      .prepare("select * from discovery_runs where organization_id = ? order by created_at desc limit ?")
+      .all(organizationId, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapDiscoveryRun(r));
   }
 
   private mapJob(row: Record<string, unknown>): BackgroundJob {

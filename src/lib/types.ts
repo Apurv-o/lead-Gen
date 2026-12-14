@@ -10,8 +10,48 @@ export type LeadStatus =
   | "disqualified"
   | "do_not_contact";
 
-export type ScoreTier = "high_priority" | "qualified" | "potential" | "low_priority";
-export type ScoreClassification = "High priority" | "Qualified" | "Potential" | "Low priority";
+export type ScoreTier =
+  | "excellent"
+  | "high_quality"
+  | "potential"
+  | "unqualified"
+  | "high_priority"
+  | "qualified"
+  | "low_priority";
+
+export type ScoreClassification =
+  | "Excellent"
+  | "High quality"
+  | "Potential"
+  | "Unqualified"
+  | "High priority"
+  | "Qualified"
+  | "Low priority";
+
+export type VerificationStatus = "verified" | "unverified" | "rejected";
+export type ConfidenceLevel = "high" | "medium" | "low";
+
+export type AiProviderType =
+  | "gemini"
+  | "openai"
+  | "anthropic"
+  | "deepseek"
+  | "openrouter"
+  | "groq"
+  | "mistral"
+  | "custom_openai";
+
+export type SearchProviderType =
+  | "tavily"
+  | "brave"
+  | "serpapi"
+  | "google_cse"
+  | "exa"
+  | "custom_search";
+
+export type ProviderCategory = "ai" | "search";
+export type ProviderPriorityRole = "primary" | "fallback" | "secondary" | "disabled";
+
 export type EmailStyle = "professional" | "friendly" | "short_direct" | "consultative";
 export type EmailProviderType = "none" | "gmail" | "resend" | "smtp";
 export type CampaignStatus = "draft" | "active" | "paused" | "completed" | "archived";
@@ -22,12 +62,16 @@ export interface WebsiteSignals {
   http_status?: number;
   final_url?: string;
   https?: boolean;
+  response_time_ms?: number;
+  html_bytes?: number;
   title?: string;
   meta_description?: string;
   h1?: string[];
   has_viewport_meta?: boolean;
   has_contact_form?: boolean;
   has_booking_or_portal_signal?: boolean;
+  has_manual_process_signal?: boolean;
+  legacy_html_indicators?: string[];
   detected_cms_or_stack?: string[];
   public_emails?: string[];
   public_phones?: string[];
@@ -36,6 +80,14 @@ export interface WebsiteSignals {
   blocked_reason?: string;
   text_length?: number;
   extracted_at?: string;
+}
+
+export interface ScoreBreakdown {
+  service_fit_score: number; // 0-25
+  verified_problems_score: number; // 0-25
+  growth_potential_score: number; // 0-20
+  service_need_score: number; // 0-20
+  info_completeness_score: number; // 0-10
 }
 
 export interface Lead {
@@ -59,6 +111,17 @@ export interface Lead {
   lead_score: number;
   score_tier: ScoreTier;
   status: LeadStatus;
+  verification_status: VerificationStatus;
+  confidence_level: ConfidenceLevel;
+  evidence_summary: string;
+  specific_problem: string;
+  recommended_service: string;
+  score_breakdown_json: Partial<ScoreBreakdown>;
+  discovery_provider: string;
+  ai_provider_used: string;
+  ai_model_used: string;
+  last_researched_at: string | null;
+  rejection_reason: string;
   assigned_campaign_id: string | null;
   assigned_campaign_name?: string | null;
   last_contact_date: string | null;
@@ -90,7 +153,7 @@ export interface LeadResearch {
   organization_id: string;
   lead_id: string;
   model_used: string;
-  analysis_source: "gemini" | "deterministic_only";
+  analysis_source: "gemini" | "deterministic_only" | string;
   business_summary: string;
   industry: string;
   target_customers: string;
@@ -120,11 +183,99 @@ export interface LeadScoreRecord {
   software_requirement_score: number;
   growth_signals_score: number;
   contact_availability_score: number;
+  service_fit_score: number;
+  verified_problems_score: number;
+  growth_potential_score: number;
+  service_need_score: number;
+  info_completeness_score: number;
+  confidence_level: ConfidenceLevel;
+  ai_provider: string;
+  ai_model: string;
+  is_verified_evidence: boolean;
   explanation: string;
   score_source: "ai" | "heuristic_baseline" | "manual_override";
   is_manual_override: boolean;
   override_reason: string | null;
   adjusted_by: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProviderConfigPublic {
+  id: string;
+  organization_id: string;
+  category: ProviderCategory;
+  provider_type: AiProviderType | SearchProviderType;
+  label: string;
+  is_enabled: boolean;
+  priority_role: ProviderPriorityRole;
+  priority_order: number;
+  model: string;
+  screening_model: string;
+  base_url: string;
+  extra_config_json: Record<string, unknown>;
+  has_key: boolean;
+  key_source: "settings" | "env" | "none";
+  masked_hint: string | null;
+  decryption_error: boolean;
+  monthly_request_limit: number;
+  monthly_budget_usd: number;
+  last_tested_at: string | null;
+  last_test_ok: boolean | null;
+  last_test_detail: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ApiUsageLog {
+  id: string;
+  organization_id: string;
+  category: ProviderCategory;
+  provider_id: string | null;
+  provider_type: string;
+  model: string;
+  operation: "discovery_search" | "screening" | "deep_research" | "email_draft" | "test_connection";
+  status: "success" | "failed" | "rate_limited" | "cached_hit";
+  prompt_tokens: number;
+  completion_tokens: number;
+  requests_count: number;
+  estimated_cost_usd: number;
+  latency_ms: number;
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ProviderUsageSummary {
+  provider_id: string | null;
+  provider_type: string;
+  category: ProviderCategory;
+  requests_this_month: number;
+  successful_requests: number;
+  failed_requests: number;
+  cached_hits: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  estimated_cost_usd: number;
+}
+
+export interface DiscoveryRun {
+  id: string;
+  organization_id: string;
+  country: string;
+  industry: string;
+  keywords: string;
+  target_count: number;
+  stage: string;
+  stages_json: Array<{ stage: string; label: string; status: "pending" | "running" | "done" | "error"; detail?: string }>;
+  discovered_raw_count: number;
+  verified_websites_count: number;
+  qualified_count: number;
+  unqualified_count: number;
+  duplicates_skipped: number;
+  providers_used_json: Record<string, unknown>;
+  status: "running" | "completed" | "failed";
+  error_message: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -346,6 +497,9 @@ export interface UserSettingsPublic {
   require_human_approval: boolean;
   compliance_lawful_basis: string;
   physical_address: string;
+  research_cache_days: number;
+  enable_cheap_screening: boolean;
+  monthly_ai_budget_usd: number;
   updated_at: string;
   secrets: {
     gemini: SecretStatus;
@@ -359,8 +513,13 @@ export interface UserSettingsPublic {
 
 export interface OverviewStats {
   total_discovered_leads: number;
-  qualified_leads: number;
-  high_quality_leads: number;
+  qualified_leads: number; // Strictly verified 80+
+  excellent_leads: number; // 90+
+  high_quality_leads: number; // 80-89
+  potential_leads: number; // 60-79
+  unqualified_leads: number; // <60 or rejected/unverified
+  verified_websites: number;
+  unverified_prospects: number;
   contactable_leads: number;
   campaigns_count: number;
   active_campaigns_count: number;
@@ -370,9 +529,23 @@ export interface OverviewStats {
   meetings_booked: number;
   conversion_rate: number;
   average_lead_score: number;
+  discovery_runs_count: number;
+  discovery_success_rate: number;
+  monthly_api_requests: number;
+  monthly_estimated_cost_usd: number;
+  provider_health: Array<{
+    id: string;
+    label: string;
+    category: ProviderCategory;
+    provider_type: string;
+    priority_role: ProviderPriorityRole;
+    is_enabled: boolean;
+    last_test_ok: boolean | null;
+    last_tested_at: string | null;
+  }>;
   acquisition_series: Array<{ date: string; count: number }>;
-  country_distribution: Array<{ name: string; count: number }>;
-  industry_distribution: Array<{ name: string; count: number }>;
+  country_distribution: Array<{ name: string; count: number; qualified_count: number; avg_score: number }>;
+  industry_distribution: Array<{ name: string; count: number; qualified_count: number; avg_score: number }>;
   quality_distribution: Array<{ tier: ScoreClassification; count: number }>;
   recent_activity: ActivityLog[];
   top_prospects: Lead[];

@@ -87,20 +87,23 @@ async function safeFetchHtml(urlString: string): Promise<{
   status: number;
   finalUrl: string;
   html: string;
+  responseTimeMs: number;
+  htmlBytes: number;
   blockedReason?: string;
 }> {
+  const started = Date.now();
   let parsed: URL;
   try {
     parsed = new URL(urlString);
   } catch {
-    return { ok: false, status: 0, finalUrl: urlString, html: "", blockedReason: "Invalid URL" };
+    return { ok: false, status: 0, finalUrl: urlString, html: "", responseTimeMs: 0, htmlBytes: 0, blockedReason: "Invalid URL" };
   }
 
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    return { ok: false, status: 0, finalUrl: urlString, html: "", blockedReason: "Unsupported protocol" };
+    return { ok: false, status: 0, finalUrl: urlString, html: "", responseTimeMs: 0, htmlBytes: 0, blockedReason: "Unsupported protocol" };
   }
   if (isUnsafeHost(parsed.hostname)) {
-    return { ok: false, status: 0, finalUrl: urlString, html: "", blockedReason: "Restricted host" };
+    return { ok: false, status: 0, finalUrl: urlString, html: "", responseTimeMs: 0, htmlBytes: 0, blockedReason: "Restricted host" };
   }
 
   const res = await fetch(parsed.toString(), {
@@ -118,6 +121,8 @@ async function safeFetchHtml(urlString: string): Promise<{
       status: res.status,
       finalUrl: res.url || urlString,
       html: "",
+      responseTimeMs: Date.now() - started,
+      htmlBytes: 0,
       blockedReason: `HTTP ${res.status} access restriction`,
     };
   }
@@ -129,11 +134,16 @@ async function safeFetchHtml(urlString: string): Promise<{
       status: res.status,
       finalUrl: res.url || urlString,
       html: "",
+      responseTimeMs: Date.now() - started,
+      htmlBytes: 0,
       blockedReason: !res.ok ? `HTTP ${res.status}` : `Non-HTML content (${contentType})`,
     };
   }
 
-  const rawText = (await res.text()).slice(0, 1_500_000);
+  const fullText = await res.text();
+  const htmlBytes = Buffer.byteLength(fullText, "utf8");
+  const rawText = fullText.slice(0, 1_500_000);
+  const responseTimeMs = Date.now() - started;
   const lower = rawText.toLowerCase();
   const marker = CAPTCHA_OR_GATE_MARKERS.find((m) => lower.includes(m));
   if (marker && rawText.length < 40_000) {
@@ -142,11 +152,13 @@ async function safeFetchHtml(urlString: string): Promise<{
       status: res.status,
       finalUrl: res.url || urlString,
       html: "",
+      responseTimeMs,
+      htmlBytes,
       blockedReason: `Protected by anti-bot or challenge gate (${marker})`,
     };
   }
 
-  return { ok: true, status: res.status, finalUrl: res.url || urlString, html: rawText };
+  return { ok: true, status: res.status, finalUrl: res.url || urlString, html: rawText, responseTimeMs, htmlBytes };
 }
 
 export function extractSignalsFromHtml(html: string, baseUrl: string): {
@@ -156,6 +168,8 @@ export function extractSignalsFromHtml(html: string, baseUrl: string): {
   hasViewportMeta: boolean;
   hasContactForm: boolean;
   hasBookingOrPortalSignal: boolean;
+  hasManualProcessSignal: boolean;
+  legacyHtmlIndicators: string[];
   detectedStack: string[];
   emails: string[];
   phones: string[];
@@ -263,6 +277,21 @@ export function extractSignalsFromHtml(html: string, baseUrl: string): {
     hasBookingOrPortalSignal = true;
   }
 
+  const hasManualProcessSignal =
+    /download\s+(?:the\s+)?(?:pdf|form)|print\s+and\s+sign|fax\s+(?:us|your)|call\s+(?:us\s+)?to\s+book|email\s+us\s+your\s+form|\.pdf(?=["'\s])/i.test(
+      `${interactiveSignals} ${bodyLower}`
+    );
+
+  const legacyHtmlIndicators: string[] = [];
+  if (!hasViewportMeta) legacyHtmlIndicators.push("Missing mobile viewport meta tag");
+  if ($("font, center, marquee").length > 0) legacyHtmlIndicators.push("Deprecated HTML tags (<font>/<center>)");
+  if (/jquery[-/](1\.|2\.)/i.test(html)) legacyHtmlIndicators.push("Legacy jQuery 1.x/2.x detected");
+  const copyrightYears = [...bodyText.matchAll(/(?:©|copyright)\s*(20\d{2})/gi)].map((m) => Number(m[1]));
+  if (copyrightYears.length > 0 && Math.max(...copyrightYears) <= 2021) {
+    legacyHtmlIndicators.push(`Outdated copyright year (${Math.max(...copyrightYears)})`);
+  }
+  if (!metaDescription) legacyHtmlIndicators.push("Missing meta description");
+
   const textEmails = bodyText.match(EMAIL_REGEX) || [];
   for (const e of textEmails) {
     const clean = e.toLowerCase();
@@ -286,6 +315,8 @@ export function extractSignalsFromHtml(html: string, baseUrl: string): {
     hasViewportMeta,
     hasContactForm,
     hasBookingOrPortalSignal,
+    hasManualProcessSignal,
+    legacyHtmlIndicators,
     detectedStack: [...detectedStack],
     emails: [...emailSet].slice(0, 8),
     phones: [...phoneSet].slice(0, 5),
@@ -383,12 +414,16 @@ export async function extractWebsiteInfo(urlString: string): Promise<ExtractedWe
         http_status: homeRes.status,
         final_url: homeRes.finalUrl,
         https: finalParsed.protocol === "https:",
+        response_time_ms: homeRes.responseTimeMs,
+        html_bytes: homeRes.htmlBytes,
         title: extracted.title,
         meta_description: extracted.metaDescription,
         h1: extracted.h1,
         has_viewport_meta: extracted.hasViewportMeta,
         has_contact_form: extracted.hasContactForm,
         has_booking_or_portal_signal: extracted.hasBookingOrPortalSignal,
+        has_manual_process_signal: extracted.hasManualProcessSignal,
+        legacy_html_indicators: extracted.legacyHtmlIndicators,
         detected_cms_or_stack: extracted.detectedStack,
         public_emails: emailList,
         public_phones: phoneList,

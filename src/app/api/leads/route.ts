@@ -3,7 +3,7 @@ import { requireApiSession } from "@/lib/auth";
 import { normalizeDomain, normalizeUrl } from "@/lib/crypto";
 import { getRepository } from "@/lib/db";
 import { runResearchForLead } from "@/lib/pipeline/discovery";
-import type { LeadStatus } from "@/lib/types";
+import type { LeadStatus, VerificationStatus } from "@/lib/types";
 import { createLeadSchema } from "@/lib/validation";
 
 export async function GET(req: Request) {
@@ -16,7 +16,19 @@ export async function GET(req: Request) {
     const country = url.searchParams.get("country") || undefined;
     const industry = url.searchParams.get("industry") || undefined;
     const status = (url.searchParams.get("status") || undefined) as LeadStatus | "all" | undefined;
+    const verificationStatus = (url.searchParams.get("verificationStatus") || undefined) as
+      | VerificationStatus
+      | "all"
+      | undefined;
+    const provider = url.searchParams.get("provider") || undefined;
+    const qualityView = (url.searchParams.get("qualityView") || undefined) as
+      | "qualified_80"
+      | "potential"
+      | "unqualified"
+      | "all"
+      | undefined;
     const minScoreParam = url.searchParams.get("minScore");
+    const maxScoreParam = url.searchParams.get("maxScore");
     const hasEmail = url.searchParams.get("hasEmail") === "true";
     const campaignId = url.searchParams.get("campaignId") || undefined;
     const sortBy = (url.searchParams.get("sortBy") || "lead_score") as
@@ -35,7 +47,11 @@ export async function GET(req: Request) {
       country,
       industry,
       status,
+      verificationStatus,
+      provider,
+      qualityView,
       minScore: minScoreParam ? Number(minScoreParam) : undefined,
+      maxScore: maxScoreParam ? Number(maxScoreParam) : undefined,
       hasEmail,
       campaignId,
       sortBy,

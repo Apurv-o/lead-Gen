@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { AlertCircle, CheckCircle2, Database, Eye, EyeOff, KeyRound, Mail, RefreshCw, ShieldCheck } from "lucide-react";
 import { AppShell } from "@/components/layout/AppShell";
+import { UniversalProvidersPanel } from "@/components/settings/UniversalProvidersPanel";
 import { CardGridSkeleton } from "@/components/ui/Skeleton";
 import { useToast } from "@/components/ui/ToastProvider";
 import { DEFAULT_GEMINI_MODEL, GEMINI_MODELS, TARGET_COUNTRIES, TARGET_INDUSTRIES } from "@/lib/constants";
@@ -25,6 +26,7 @@ export default function SettingsPage() {
   const [testFeedback, setTestFeedback] = useState<
     Record<string, { ok: boolean; detail: string }>
   >({});
+  const [providerRefresh, setProviderRefresh] = useState(0);
 
   // Form fields
   const [geminiModel, setGeminiModel] = useState(DEFAULT_GEMINI_MODEL);
@@ -136,6 +138,7 @@ export default function SettingsPage() {
       setShowTavilyDraft(false);
       setShowEmailDraft(false);
       window.dispatchEvent(new Event("aurvon:settings-updated"));
+      setProviderRefresh((n) => n + 1);
       pushToast({
         title: "Settings saved securely",
         description: "API secrets are encrypted server-side and never displayed in plaintext.",
@@ -199,6 +202,7 @@ export default function SettingsPage() {
         return next;
       });
       window.dispatchEvent(new Event("aurvon:settings-updated"));
+      setProviderRefresh((n) => n + 1);
       pushToast({
         title: `${kind.toUpperCase()} key saved`,
         description: "Encrypted and persisted on server. Plaintext cleared from browser.",
@@ -231,6 +235,7 @@ export default function SettingsPage() {
         return next;
       });
       window.dispatchEvent(new Event("aurvon:settings-updated"));
+      setProviderRefresh((n) => n + 1);
       pushToast({ title: "Saved key cleared", variant: "info" });
     }
   }
@@ -633,6 +638,12 @@ export default function SettingsPage() {
               </button>
             </div>
           </div>
+
+          <UniversalProvidersPanel
+            settings={settings}
+            refreshToken={providerRefresh}
+            onSettingsUpdated={loadSettings}
+          />
 
           {/* 2. Email Provider & Sender Identity */}
           <div className="surface-card space-y-5 p-6">

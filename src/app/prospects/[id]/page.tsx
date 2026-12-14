@@ -15,7 +15,7 @@ import {
 } from "lucide-react";
 import { AppShell } from "@/components/layout/AppShell";
 import { CardGridSkeleton } from "@/components/ui/Skeleton";
-import { ScoreBadge, StatusBadge } from "@/components/ui/StatusBadge";
+import { ScoreBadge, StatusBadge, VerificationBadge } from "@/components/ui/StatusBadge";
 import { useToast } from "@/components/ui/ToastProvider";
 import { LEAD_STATUSES, LEAD_STATUS_LABELS } from "@/lib/constants";
 import type {
@@ -43,11 +43,11 @@ export default function ProspectProfilePage() {
 
   const [researchBusy, setResearchBusy] = useState(false);
   const [overrideOpen, setOverrideOpen] = useState(false);
-  const [sIndustry, setSIndustry] = useState(15);
-  const [sTech, setSTech] = useState(15);
-  const [sSoftware, setSSoftware] = useState(12);
-  const [sGrowth, setSGrowth] = useState(8);
-  const [sContact, setSContact] = useState(8);
+  const [sServiceFit, setSServiceFit] = useState(15);
+  const [sVerifiedProblems, setSVerifiedProblems] = useState(15);
+  const [sGrowthPotential, setSGrowthPotential] = useState(12);
+  const [sServiceNeed, setSServiceNeed] = useState(12);
+  const [sInfoComplete, setSInfoComplete] = useState(6);
   const [overrideReason, setOverrideReason] = useState("");
   const [overrideBusy, setOverrideBusy] = useState(false);
 
@@ -67,11 +67,11 @@ export default function ProspectProfilePage() {
       setActivity(data.activity || []);
       const latestScore = (data.scores || [])[0] as LeadScoreRecord | undefined;
       if (latestScore) {
-        setSIndustry(latestScore.industry_relevance_score);
-        setSTech(latestScore.technology_opportunity_score);
-        setSSoftware(latestScore.software_requirement_score);
-        setSGrowth(latestScore.growth_signals_score);
-        setSContact(latestScore.contact_availability_score);
+        setSServiceFit(latestScore.service_fit_score ?? latestScore.industry_relevance_score);
+        setSVerifiedProblems(latestScore.verified_problems_score ?? latestScore.technology_opportunity_score);
+        setSGrowthPotential(latestScore.growth_potential_score ?? latestScore.growth_signals_score);
+        setSServiceNeed(latestScore.service_need_score ?? latestScore.software_requirement_score);
+        setSInfoComplete(latestScore.info_completeness_score ?? latestScore.contact_availability_score);
       }
     } catch (err) {
       pushToast({
@@ -125,11 +125,11 @@ export default function ProspectProfilePage() {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          industry_relevance_score: sIndustry,
-          technology_opportunity_score: sTech,
-          software_requirement_score: sSoftware,
-          growth_signals_score: sGrowth,
-          contact_availability_score: sContact,
+          service_fit_score: sServiceFit,
+          verified_problems_score: sVerifiedProblems,
+          growth_potential_score: sGrowthPotential,
+          service_need_score: sServiceNeed,
+          info_completeness_score: sInfoComplete,
           override_reason: overrideReason,
         }),
       });
@@ -274,11 +274,17 @@ export default function ProspectProfilePage() {
               <div className="surface-card p-5">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
-                    <h2 className="text-sm font-semibold text-[#172424]">
-                      Lead Score Breakdown ({lead.lead_score}/100)
-                    </h2>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="text-sm font-semibold text-[#172424]">
+                        Evidence-Based Lead Score ({lead.lead_score}/100)
+                      </h2>
+                      <VerificationBadge
+                        status={lead.verification_status}
+                        confidence={lead.confidence_level}
+                      />
+                    </div>
                     <p className="text-xs text-[#536360]">
-                      Prioritization signal across 5 weighted dimensions — not proof of purchase intent.
+                      Strict 25/25/20/20/10 criteria — unverified leads are capped below 80 and never qualified.
                     </p>
                   </div>
                   <button
@@ -290,14 +296,40 @@ export default function ProspectProfilePage() {
                   </button>
                 </div>
 
+                {(lead.recommended_service || lead.specific_problem || lead.evidence_summary) && (
+                  <div className="mt-4 grid gap-3 rounded-lg border border-[#DDD7C8] bg-[#FCFBF7] p-3.5 text-xs sm:grid-cols-2">
+                    <div>
+                      <span className="font-semibold text-[#092B2B]">Recommended Aurvon Service:</span>{" "}
+                      <span>{lead.recommended_service || "Pending analysis"}</span>
+                    </div>
+                    <div>
+                      <span className="font-semibold text-[#092B2B]">AI Provider / Research Date:</span>{" "}
+                      <span>
+                        {lead.ai_provider_used || "none"} {lead.ai_model_used ? `(${lead.ai_model_used})` : ""}
+                        {lead.last_researched_at ? ` · ${lead.last_researched_at.slice(0, 10)}` : ""}
+                      </span>
+                    </div>
+                    <div className="sm:col-span-2">
+                      <span className="font-semibold text-[#092B2B]">Specific Problem:</span>{" "}
+                      <span className="text-[#172424]">{lead.specific_problem || "None verified"}</span>
+                    </div>
+                    <div className="sm:col-span-2">
+                      <span className="font-semibold text-[#092B2B]">Verified Evidence Summary:</span>{" "}
+                      <span className="text-[#536360]">
+                        {lead.evidence_summary || lead.rejection_reason || lead.opportunity_summary}
+                      </span>
+                    </div>
+                  </div>
+                )}
+
                 {latestScore ? (
                   <div className="mt-4 space-y-3">
                     {[
-                      ["Industry Relevance", latestScore.industry_relevance_score, 25],
-                      ["Technology Opportunity", latestScore.technology_opportunity_score, 25],
-                      ["Software Requirement", latestScore.software_requirement_score, 20],
-                      ["Business Growth Signals", latestScore.growth_signals_score, 15],
-                      ["Public Contact Availability", latestScore.contact_availability_score, 15],
+                      ["Service Fit", latestScore.service_fit_score ?? latestScore.industry_relevance_score, 25],
+                      ["Verified Tech/Website Problems", latestScore.verified_problems_score ?? latestScore.technology_opportunity_score, 25],
+                      ["Business Growth & Potential", latestScore.growth_potential_score ?? latestScore.growth_signals_score, 20],
+                      ["Likelihood of Needing Aurvon", latestScore.service_need_score ?? latestScore.software_requirement_score, 20],
+                      ["Public Business Info Quality", latestScore.info_completeness_score ?? latestScore.contact_availability_score, 10],
                     ].map(([label, pts, max]) => (
                       <div key={String(label)}>
                         <div className="mb-1 flex justify-between text-xs">
@@ -313,7 +345,9 @@ export default function ProspectProfilePage() {
                       </div>
                     ))}
                     <p className="rounded-lg bg-[#F4F0E5] p-3 text-xs leading-5 text-[#172424]">
-                      <span className="font-semibold">Rationale ({latestScore.score_source}):</span>{" "}
+                      <span className="font-semibold">
+                        Rationale ({latestScore.score_source} · {latestScore.ai_provider || "system"}):
+                      </span>{" "}
                       {latestScore.explanation}
                     </p>
                   </div>
@@ -327,11 +361,11 @@ export default function ProspectProfilePage() {
                   <form onSubmit={submitScoreOverride} className="mt-4 space-y-3 border-t border-[#EAE4D6] pt-4">
                     <div className="grid gap-3 sm:grid-cols-5">
                       {[
-                        ["Industry (0-25)", sIndustry, setSIndustry, 25],
-                        ["Tech Opp (0-25)", sTech, setSTech, 25],
-                        ["Software (0-20)", sSoftware, setSSoftware, 20],
-                        ["Growth (0-15)", sGrowth, setSGrowth, 15],
-                        ["Contact (0-15)", sContact, setSContact, 15],
+                        ["Service Fit (0-25)", sServiceFit, setSServiceFit, 25],
+                        ["Verified Problems (0-25)", sVerifiedProblems, setSVerifiedProblems, 25],
+                        ["Growth (0-20)", sGrowthPotential, setSGrowthPotential, 20],
+                        ["Service Need (0-20)", sServiceNeed, setSServiceNeed, 20],
+                        ["Info Quality (0-10)", sInfoComplete, setSInfoComplete, 10],
                       ].map(([label, val, setter, max]: any) => (
                         <label key={label} className="text-[11px] font-medium text-[#536360]">
                           {label}
@@ -366,7 +400,7 @@ export default function ProspectProfilePage() {
                         disabled={overrideBusy}
                         className="rounded-lg bg-[#E87543] px-3.5 py-1.5 text-xs font-semibold text-white"
                       >
-                        {overrideBusy ? "Saving..." : `Save Audit (${sIndustry + sTech + sSoftware + sGrowth + sContact}/100)`}
+                        {overrideBusy ? "Saving..." : `Save Audit (${sServiceFit + sVerifiedProblems + sGrowthPotential + sServiceNeed + sInfoComplete}/100)`}
                       </button>
                     </div>
                   </form>

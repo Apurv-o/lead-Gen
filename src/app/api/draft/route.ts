@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { generateEmailWithGemini, renderTemplateDraft } from "@/lib/ai/gemini";
+import { generateEmailWithAi, renderTemplateDraft } from "@/lib/ai/gemini";
 import { requireApiSession } from "@/lib/auth";
 import { getRepository } from "@/lib/db";
 import { checkRateLimit, getClientKey } from "@/lib/rate-limit";
@@ -30,33 +30,33 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: "Prospect not found." }, { status: 404 });
     }
 
-    const [settings, secrets, researchList, template] = await Promise.all([
+    const [settings, researchList, template, aiProviders] = await Promise.all([
       repo.getSettings(auth.user.organizationId),
-      repo.getResolvedSecrets(auth.user.organizationId),
       repo.listLeadResearch(auth.user.organizationId, lead.id),
       parsed.data.template_id
         ? repo.getEmailTemplateById(auth.user.organizationId, parsed.data.template_id)
         : Promise.resolve(null),
+      repo.listExecutableProviders(auth.user.organizationId, "ai"),
     ]);
 
     const latestResearch = researchList[0] ?? null;
     let subject = "";
     let emailBody = "";
-    let generatedWith: "gemini" | "template" = "gemini";
+    let generatedWith = "template";
 
     if (parsed.data.use_ai) {
-      if (!secrets.geminiApiKey) {
+      if (aiProviders.length === 0) {
         return NextResponse.json(
           {
             error:
-              "GEMINI_API_KEY is required for AI email generation. Configure it in Settings or .env.local, or turn off AI mode to compose from a reusable template.",
+              "No enabled AI provider with an API key is configured. Add Gemini, OpenAI, Claude, or another AI provider in Settings, or turn off AI mode to use a template.",
           },
           { status: 400 }
         );
       }
-      const res = await generateEmailWithGemini({
-        apiKey: secrets.geminiApiKey,
-        model: settings.gemini_model,
+      const res = await generateEmailWithAi({
+        repo,
+        organizationId: auth.user.organizationId,
         lead,
         research: latestResearch,
         style: parsed.data.style,
@@ -69,6 +69,7 @@ export async function POST(req: Request) {
       });
       subject = res.subject;
       emailBody = res.body;
+      generatedWith = `${res.provider_used}:${res.model_used}`;
     } else {
       const templates = template ? [template] : await repo.listEmailTemplates(auth.user.organizationId);
       const chosen =

@@ -15,10 +15,19 @@ import { LeadDrawer } from "@/components/prospects/LeadDrawer";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { TableSkeleton } from "@/components/ui/Skeleton";
-import { ScoreBadge, StatusBadge } from "@/components/ui/StatusBadge";
+import { ScoreBadge, StatusBadge, VerificationBadge } from "@/components/ui/StatusBadge";
 import { useToast } from "@/components/ui/ToastProvider";
-import { LEAD_STATUSES, LEAD_STATUS_LABELS, TARGET_COUNTRIES, TARGET_INDUSTRIES } from "@/lib/constants";
-import type { Campaign, Lead, LeadStatus } from "@/lib/types";
+import {
+  AI_PROVIDER_CATALOG,
+  LEAD_STATUSES,
+  LEAD_STATUS_LABELS,
+  SEARCH_PROVIDER_CATALOG,
+  TARGET_COUNTRIES,
+  TARGET_INDUSTRIES,
+} from "@/lib/constants";
+import type { Campaign, Lead, LeadStatus, VerificationStatus } from "@/lib/types";
+
+type QualityTab = "qualified_80" | "potential" | "unqualified" | "all";
 
 export default function AllProspectsPage() {
   const { pushToast } = useToast();
@@ -27,11 +36,14 @@ export default function AllProspectsPage() {
   const [loading, setLoading] = useState(true);
   const [total, setTotal] = useState(0);
 
-  // Filters
+  // Quality cohorts + filters
+  const [qualityView, setQualityView] = useState<QualityTab>("qualified_80");
   const [search, setSearch] = useState("");
   const [country, setCountry] = useState("all");
   const [industry, setIndustry] = useState("all");
   const [status, setStatus] = useState<LeadStatus | "all">("all");
+  const [verificationStatus, setVerificationStatus] = useState<VerificationStatus | "all">("all");
+  const [providerFilter, setProviderFilter] = useState("all");
   const [minScore, setMinScore] = useState("");
   const [hasEmail, setHasEmail] = useState(false);
   const [sortBy, setSortBy] = useState<"lead_score" | "discovery_date" | "company_name">("lead_score");
@@ -50,10 +62,13 @@ export default function AllProspectsPage() {
     setLoading(true);
     try {
       const qs = new URLSearchParams();
+      qs.set("qualityView", qualityView);
       if (search.trim()) qs.set("search", search.trim());
       if (country !== "all") qs.set("country", country);
       if (industry !== "all") qs.set("industry", industry);
       if (status !== "all") qs.set("status", status);
+      if (verificationStatus !== "all") qs.set("verificationStatus", verificationStatus);
+      if (providerFilter !== "all") qs.set("provider", providerFilter);
       if (minScore) qs.set("minScore", minScore);
       if (hasEmail) qs.set("hasEmail", "true");
       qs.set("sortBy", sortBy);
@@ -79,7 +94,7 @@ export default function AllProspectsPage() {
     } finally {
       setLoading(false);
     }
-  }, [search, country, industry, status, minScore, hasEmail, sortBy, sortDir, pushToast]);
+  }, [qualityView, search, country, industry, status, verificationStatus, providerFilter, minScore, hasEmail, sortBy, sortDir, pushToast]);
 
   useEffect(() => {
     loadData();
@@ -114,9 +129,15 @@ export default function AllProspectsPage() {
       "Public Phone",
       "Contact Page",
       "Lead Score",
+      "Verification Status",
+      "Confidence",
+      "Specific Problem",
+      "Recommended Service",
+      "Evidence Summary",
       "Status",
-      "Opportunity Summary",
-      "Discovery Date",
+      "AI Provider",
+      "Search Provider",
+      "Research Date",
       "Source URL",
     ];
     const rows = [
@@ -132,9 +153,15 @@ export default function AllProspectsPage() {
         l.public_phone || "",
         l.contact_page || "",
         String(l.lead_score),
+        l.verification_status,
+        l.confidence_level,
+        l.specific_problem,
+        l.recommended_service,
+        l.evidence_summary || l.opportunity_summary,
         l.status,
-        l.opportunity_summary,
-        l.discovery_date,
+        l.ai_provider_used ? `${l.ai_provider_used} (${l.ai_model_used})` : "",
+        l.discovery_provider,
+        l.last_researched_at || "",
         l.source_url || "",
       ]),
     ];
@@ -212,6 +239,39 @@ export default function AllProspectsPage() {
         </>
       }
     >
+      {/* Cohort Tabs: Qualified (80+) strictly separated from Potential and Rejected/Unqualified */}
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap gap-2">
+          {(
+            [
+              ["qualified_80", "Qualified Leads (80+ Verified)"],
+              ["potential", "Potential (60–79)"],
+              ["unqualified", "Rejected & Unqualified"],
+              ["all", "All Prospects"],
+            ] as Array<[QualityTab, string]>
+          ).map(([tabId, label]) => (
+            <button
+              key={tabId}
+              type="button"
+              onClick={() => {
+                setQualityView(tabId);
+                setSelectedIds([]);
+              }}
+              className={`rounded-lg px-3.5 py-2 text-xs font-semibold transition ${
+                qualityView === tabId
+                  ? "bg-[#092B2B] text-[#F4F0E5]"
+                  : "border border-[#DDD7C8] bg-[#FCFBF7] text-[#536360] hover:text-[#172424]"
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <span className="text-xs text-[#536360]">
+          Showing {total} matching prospect(s)
+        </span>
+      </div>
+
       {/* Filters Bar */}
       <div className="surface-card mb-5 p-4">
         <div className="grid gap-3 md:grid-cols-6">
@@ -248,11 +308,35 @@ export default function AllProspectsPage() {
           </select>
 
           <select
-            value={status}
-            onChange={(e) => setStatus(e.target.value as LeadStatus | "all")}
+            value={verificationStatus}
+            onChange={(e) => setVerificationStatus(e.target.value as VerificationStatus | "all")}
             className="rounded-lg border border-[#DDD7C8] bg-white px-2.5 py-2 text-xs"
           >
-            <option value="all">All Statuses</option>
+            <option value="all">All Verification</option>
+            <option value="verified">Verified Website &amp; Evidence</option>
+            <option value="unverified">Unverified / Insufficient</option>
+            <option value="rejected">Rejected</option>
+          </select>
+
+          <select
+            value={providerFilter}
+            onChange={(e) => setProviderFilter(e.target.value)}
+            className="rounded-lg border border-[#DDD7C8] bg-white px-2.5 py-2 text-xs"
+          >
+            <option value="all">All Providers</option>
+            {[...AI_PROVIDER_CATALOG, ...SEARCH_PROVIDER_CATALOG].map((p) => (
+              <option key={p.id} value={p.id}>{p.name}</option>
+            ))}
+          </select>
+        </div>
+
+        <div className="mt-3 flex flex-wrap items-center gap-4 text-xs text-[#536360]">
+          <select
+            value={status}
+            onChange={(e) => setStatus(e.target.value as LeadStatus | "all")}
+            className="rounded-lg border border-[#DDD7C8] bg-white px-2.5 py-1.5 text-xs"
+          >
+            <option value="all">All Lead Statuses</option>
             {LEAD_STATUSES.map((s) => (
               <option key={s} value={s}>{LEAD_STATUS_LABELS[s]}</option>
             ))}
@@ -265,16 +349,14 @@ export default function AllProspectsPage() {
               setSortBy(sb);
               setSortDir(sd);
             }}
-            className="rounded-lg border border-[#DDD7C8] bg-white px-2.5 py-2 text-xs"
+            className="rounded-lg border border-[#DDD7C8] bg-white px-2.5 py-1.5 text-xs"
           >
             <option value="lead_score:desc">Sort: Highest Score</option>
             <option value="lead_score:asc">Sort: Lowest Score</option>
             <option value="discovery_date:desc">Sort: Newest Discovered</option>
             <option value="company_name:asc">Sort: Name (A–Z)</option>
           </select>
-        </div>
 
-        <div className="mt-3 flex flex-wrap items-center gap-4 text-xs text-[#536360]">
           <label className="flex items-center gap-1.5">
             <span>Min Score:</span>
             <input
@@ -283,7 +365,7 @@ export default function AllProspectsPage() {
               max={100}
               value={minScore}
               onChange={(e) => setMinScore(e.target.value)}
-              placeholder="0"
+              placeholder={qualityView === "qualified_80" ? "80" : "0"}
               className="w-16 rounded border border-[#DDD7C8] bg-white px-2 py-1 text-xs"
             />
           </label>
@@ -432,23 +514,37 @@ export default function AllProspectsPage() {
                         className="accent-[#E87543]"
                       />
                     </td>
-                    <td className="max-w-[190px] px-3 py-3">
+                    <td className="max-w-[230px] px-3 py-3">
                       <div className="truncate font-semibold text-[#092B2B]">{l.company_name}</div>
                       <div className="truncate font-mono text-xs text-[#536360]">{l.domain}</div>
+                      {l.recommended_service && (
+                        <div className="mt-0.5 truncate text-[11px] font-medium text-[#E87543]">
+                          {l.recommended_service}
+                        </div>
+                      )}
                     </td>
                     <td className="px-3 py-3 text-xs">
                       <div className="text-[#172424]">{l.city ? `${l.city}, ` : ""}{l.country}</div>
                       <div className="text-[#536360]">{l.industry}</div>
                     </td>
                     <td className="whitespace-nowrap px-3 py-3">
-                      <ScoreBadge score={l.lead_score} />
+                      <div className="flex flex-col items-start gap-1">
+                        <ScoreBadge score={l.lead_score} />
+                        <VerificationBadge
+                          status={l.verification_status}
+                          confidence={l.confidence_level}
+                        />
+                      </div>
                     </td>
                     <td className="max-w-[180px] px-3 py-3 text-xs">
                       <div className="truncate font-mono text-[#172424]">{l.public_email || "—"}</div>
                       <div className="truncate text-[#536360]">{l.public_phone || (l.contact_page ? "Contact page" : "No public info")}</div>
                     </td>
                     <td className="hidden px-3 py-3 text-xs text-[#536360] xl:table-cell">
-                      {l.assigned_campaign_name || "Unassigned"}
+                      <div>{l.assigned_campaign_name || "Unassigned"}</div>
+                      {l.ai_provider_used && (
+                        <div className="text-[11px] opacity-80">AI: {l.ai_provider_used}</div>
+                      )}
                     </td>
                     <td className="whitespace-nowrap px-3 py-3">
                       <StatusBadge status={l.status} />
